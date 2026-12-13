@@ -225,3 +225,6 @@ __marimo__/
 data/
 outputs/
 *.mp4
+
+# model weights
+*.pt
