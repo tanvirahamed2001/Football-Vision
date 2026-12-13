@@ -18,6 +18,7 @@ idna==3.22
 iniconfig==2.3.1
 itsdangerous==2.2.0
 Jinja2==3.1.6
+joblib==1.6.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 kiwisolver==1.5.1
@@ -50,11 +51,13 @@ PyYAML==6.0.4
 referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1
+scikit-learn==1.9.1
 scipy==1.17.1
 starlette==1.10.0
 streamlit==1.68.0
 supervision==0.33.2
 sympy==1.14.0
+threadpoolctl==3.8.0
 torch==2.15.0
 torchvision==0.29.2
 tqdm==4.70.1
