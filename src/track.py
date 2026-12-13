@@ -14,9 +14,15 @@ import supervision as sv
 
 from src.detect import PERSON_CLASS_ID, TARGET_CLASSES, get_device
 from src.scene_filter import is_camera_cut, is_wide_play_frame
+from src.team_classifier import TeamClassifier, extract_jersey_color
 
 DEFAULT_OUTPUT_DIR = Path("outputs")
 TRACE_LENGTH = 30  # frames of trail drawn behind each player
+WARMUP_WIDE_FRAMES = 30  # wide-play frames of jersey colours used to fit the teams
+# Palette slots used with custom_color_lookup.
+TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT, BALL_SLOT = 0, 1, 2, 3
+UNASSIGNED_COLOR = sv.Color(r=200, g=200, b=200)
+BALL_COLOR = sv.Color(r=255, g=215, b=0)
 
 
 def default_output_path(video_path: str | Path) -> Path:
@@ -57,6 +63,7 @@ def track_video(
     tracker: str = "botsort.yaml",
     filter_scenes: bool = True,
     max_frames: int | None = None,
+    classify_teams: bool = True,
 ) -> dict:
     """Track players and ball through a video and write an annotated mp4.
 
@@ -94,9 +101,17 @@ def track_video(
 
     device = get_device()
     model = YOLO(model_name)
-    box_annotator = sv.BoxAnnotator()
-    label_annotator = sv.LabelAnnotator()
-    trace_annotator = sv.TraceAnnotator(trace_length=TRACE_LENGTH)
+    palette = sv.ColorPalette([UNASSIGNED_COLOR] * 3 + [BALL_COLOR])
+    box_annotator = sv.BoxAnnotator(color=palette)
+    label_annotator = sv.LabelAnnotator(color=palette, text_color=sv.Color.BLACK)
+    trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
+    annotators = (box_annotator, label_annotator, trace_annotator)
+
+    team_classifier = TeamClassifier() if classify_teams else None
+    warmup_target = min(WARMUP_WIDE_FRAMES, max_frames) if max_frames else WARMUP_WIDE_FRAMES
+    warmup_colors: list[np.ndarray] = []
+    warmup_frames = 0
+    team_detections = [0, 0]
 
     frames_processed = 0
     wide_play_frames = 0
@@ -115,7 +130,10 @@ def track_video(
             if filter_scenes and is_camera_cut(prev_frame, frame):
                 camera_cuts += 1
                 reset_tracker(model)
-                trace_annotator = sv.TraceAnnotator(trace_length=TRACE_LENGTH)
+                trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
+                annotators = (box_annotator, label_annotator, trace_annotator)
+                if team_classifier is not None:
+                    team_classifier.reset_votes()
             prev_frame = frame
 
             result = model.track(
@@ -137,21 +155,61 @@ def track_video(
                 continue
 
             wide_play_frames += 1
+
+            if team_classifier is not None and not team_classifier.is_fitted:
+                warmup_colors.extend(
+                    c for c in (extract_jersey_color(frame, b) for b in person_boxes) if c is not None
+                )
+                warmup_frames += 1
+                if warmup_frames >= warmup_target:
+                    try:
+                        team_classifier.fit(warmup_colors)
+                    except ValueError:
+                        pass  # not enough distinct colours yet; keep collecting
+                    else:
+                        palette = sv.ColorPalette(
+                            [sv.Color.from_bgr_tuple(c) for c in team_classifier.team_colors_bgr]
+                            + [UNASSIGNED_COLOR, BALL_COLOR]
+                        )
+                        for annotator in annotators:
+                            annotator.color = palette
+
             annotated = frame.copy()
             # Ultralytics returns only confirmed tracks; tracker_id is None when there are none.
             if detections.tracker_id is not None and len(detections):
-                tracked = detections
-                for cid, tid in zip(tracked.class_id, tracked.tracker_id):
-                    if cid == PERSON_CLASS_ID:
-                        player_track_frames[int(tid)] += 1
-                labels = [
-                    f"#{int(tid)}" if cid == PERSON_CLASS_ID else "ball"
-                    for cid, tid in zip(tracked.class_id, tracked.tracker_id)
-                ]
-                annotated = trace_annotator.annotate(scene=annotated, detections=tracked)
-                annotated = box_annotator.annotate(scene=annotated, detections=tracked)
+                labels, slots = [], []
+                for xyxy, cid, tid in zip(detections.xyxy, detections.class_id, detections.tracker_id):
+                    tid = int(tid)
+                    if cid != PERSON_CLASS_ID:
+                        labels.append("ball")
+                        slots.append(BALL_SLOT)
+                        continue
+                    player_track_frames[tid] += 1
+                    team = None
+                    if team_classifier is not None and team_classifier.is_fitted:
+                        color = extract_jersey_color(frame, xyxy)
+                        team = (
+                            team_classifier.assign_track_team(tid, color)
+                            if color is not None
+                            else team_classifier.team_of(tid)
+                        )
+                    if team is None:
+                        labels.append(f"#{tid}")
+                        slots.append(UNASSIGNED_SLOT)
+                    else:
+                        team_detections[team] += 1
+                        labels.append(f"T{team} #{tid}")
+                        slots.append(TEAM0_SLOT if team == 0 else TEAM1_SLOT)
+
+                lookup = np.asarray(slots, dtype=np.int64)
+                annotated = trace_annotator.annotate(
+                    scene=annotated, detections=detections, custom_color_lookup=lookup
+                )
+                annotated = box_annotator.annotate(
+                    scene=annotated, detections=detections, custom_color_lookup=lookup
+                )
                 annotated = label_annotator.annotate(
-                    scene=annotated, detections=tracked, labels=labels
+                    scene=annotated, detections=detections, labels=labels, custom_color_lookup=lookup
                 )
             writer.write(annotated)
             frames_processed += 1
@@ -171,6 +229,8 @@ def track_video(
         "avg_fps": round(frames_processed / elapsed, 2) if elapsed > 0 else 0.0,
         "unique_track_ids": len(player_track_frames),
         "avg_track_length_frames": round(float(np.mean(lengths)), 2) if lengths else 0.0,
+        "team_0_detections": team_detections[0],
+        "team_1_detections": team_detections[1],
         "output_path": str(output_path),
     }
 
@@ -189,6 +249,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Track every frame; skip camera-cut and wide-play filtering",
     )
     p.add_argument("--max-frames", type=int, default=None, help="Stop after N frames")
+    p.add_argument(
+        "--no-team-classify",
+        dest="classify_teams",
+        action="store_false",
+        help="Skip jersey-colour team clustering",
+    )
     return p.parse_args(argv)
 
 
@@ -203,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             tracker=args.tracker,
             filter_scenes=args.filter_scenes,
             max_frames=args.max_frames,
+            classify_teams=args.classify_teams,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -95,6 +95,10 @@ class TeamClassifier:
         self._decided[track_id] = team
         return team
 
+    def team_of(self, track_id: int) -> int | None:
+        """Current majority team for `track_id`, or None if it has no votes yet."""
+        return self._decided.get(track_id)
+
     def reset_votes(self) -> None:
         """Forget per-track history (e.g. after a camera cut); keep team centroids."""
         self._votes.clear()
