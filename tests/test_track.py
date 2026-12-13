@@ -114,3 +114,16 @@ def test_track_video_assigns_teams_from_jersey_colours(tmp_path, monkeypatch):
     assert metrics["team_0_detections"] == 8
     assert metrics["team_1_detections"] == 8
     assert metrics["unique_track_ids"] == 4
+
+
+def test_default_tracker_config_exists_and_is_football_tuned():
+    import yaml
+
+    from src.track import DEFAULT_TRACKER
+
+    cfg = yaml.safe_load(open(DEFAULT_TRACKER))
+    assert cfg["tracker_type"] == "botsort"
+    assert cfg["track_buffer"] == 60
+    assert cfg["track_high_thresh"] == 0.5
+    assert cfg["new_track_thresh"] == 0.6
+    assert cfg["match_thresh"] == 0.8

@@ -17,6 +17,8 @@ from src.scene_filter import is_camera_cut, is_wide_play_frame
 from src.team_classifier import TeamClassifier, extract_jersey_color
 
 DEFAULT_OUTPUT_DIR = Path("outputs")
+# Resolved from the repo root so the default works from any working directory.
+DEFAULT_TRACKER = str(Path(__file__).resolve().parent.parent / "configs" / "botsort_football.yaml")
 TRACE_LENGTH = 30  # frames of trail drawn behind each player
 WARMUP_WIDE_FRAMES = 30  # wide-play frames of jersey colours used to fit the teams
 # Palette slots used with custom_color_lookup.
@@ -60,7 +62,7 @@ def track_video(
     output_path: str | Path | None = None,
     model_name: str = "yolo11n.pt",
     conf: float = 0.25,
-    tracker: str = "botsort.yaml",
+    tracker: str = DEFAULT_TRACKER,
     filter_scenes: bool = True,
     max_frames: int | None = None,
     classify_teams: bool = True,
@@ -241,7 +243,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", default=None, help="Output mp4 path")
     p.add_argument("--model", default="yolo11n.pt", help="Ultralytics model weights")
     p.add_argument("--conf", type=float, default=0.25, help="Confidence threshold")
-    p.add_argument("--tracker", default="botsort.yaml", help="Ultralytics tracker config")
+    p.add_argument(
+        "--tracker",
+        default=DEFAULT_TRACKER,
+        help="Tracker config (default: configs/botsort_football.yaml; Ultralytics' stock: botsort.yaml)",
+    )
     p.add_argument(
         "--no-scene-filter",
         dest="filter_scenes",

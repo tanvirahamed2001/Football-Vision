@@ -1,0 +1,20 @@
+# BoT-SORT tuned for broadcast football to reduce ID churn.
+# Based on Ultralytics' default cfg/trackers/botsort.yaml (ultralytics 8.4.236);
+# changed values are marked "football".
+
+tracker_type: botsort
+track_high_thresh: 0.5 # football: was 0.25. Only confident detections take part in first-stage matching
+track_low_thresh: 0.1
+new_track_thresh: 0.6 # football: was 0.25. Low-confidence detections can't spawn throwaway IDs
+track_buffer: 60 # football: was 30. Keep lost tracks ~2s at 30 fps through occlusions
+match_thresh: 0.8
+fuse_score: True
+
+# BoT-SORT specifics
+gmc_method: sparseOptFlow # global motion compensation for the panning broadcast camera
+
+# ReID
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: False
+model: auto
