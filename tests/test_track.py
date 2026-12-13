@@ -1,3 +1,6 @@
+import csv
+import json
+
 import cv2
 import numpy as np
 import pytest
@@ -172,3 +175,118 @@ def test_cli_accepts_warmup_sec(tmp_path):
     out = tmp_path / "cli.mp4"
     assert main(["--video", str(video), "--output", str(out), "--warmup-sec", "0.5"]) == 0
     assert out.exists()
+
+
+# --------------------------------------------------------------- phase 4
+
+NEW_METRIC_KEYS = {
+    "ball_raw_frames",
+    "ball_interpolated_frames",
+    "team_0_possession_pct",
+    "team_1_possession_pct",
+    "passes_count",
+    "turnovers_count",
+    "telemetry_json_path",
+    "telemetry_csv_path",
+}
+CSV_HEADER = [
+    "frame_idx", "time_sec", "is_wide_play", "ball_x", "ball_y",
+    "ball_interpolated", "carrier_id", "possession_team",
+]
+
+
+def test_track_video_writes_telemetry_and_handles_no_ball(tmp_path):
+    # The dummy clip has no people and no ball.
+    video = _make_dummy_video(tmp_path / "dummy.mp4")
+    metrics = track_video(video, output_path=tmp_path / "out" / "dummy_tracked.mp4", filter_scenes=False)
+
+    assert (EXPECTED_KEYS | NEW_METRIC_KEYS) <= metrics.keys()
+    assert metrics["ball_raw_frames"] == 0
+    assert metrics["ball_interpolated_frames"] == 0
+    assert metrics["team_0_possession_pct"] == metrics["team_1_possession_pct"] == 0.0
+    assert metrics["passes_count"] == metrics["turnovers_count"] == 0
+
+    json_path = tmp_path / "out" / "dummy_telemetry.json"
+    csv_path = tmp_path / "out" / "dummy_telemetry.csv"
+    assert metrics["telemetry_json_path"] == str(json_path)
+    assert metrics["telemetry_csv_path"] == str(csv_path)
+
+    payload = json.loads(json_path.read_text())
+    assert set(payload) == {"metrics", "possession", "team_colors_bgr", "events"}
+    assert payload["metrics"]["frames_processed"] == 10
+    assert payload["events"] == []
+
+    with csv_path.open() as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0] == CSV_HEADER
+    assert len(rows) == 1 + 10
+    assert [r[0] for r in rows[1:]] == [str(i) for i in range(10)]
+    assert all(r[3] == "" and r[7] == "" for r in rows[1:])  # no ball, no possession
+
+
+def test_no_telemetry_skips_files(tmp_path):
+    video = _make_dummy_video(tmp_path / "dummy.mp4", n_frames=3)
+    metrics = track_video(
+        video, output_path=tmp_path / "o.mp4", filter_scenes=False, export_telemetry=False
+    )
+    assert metrics["telemetry_json_path"] is None and metrics["telemetry_csv_path"] is None
+    assert not list(tmp_path.glob("*_telemetry.*"))
+
+
+def test_cli_no_telemetry_flag(tmp_path):
+    video = _make_dummy_video(tmp_path / "dummy.mp4", n_frames=3)
+    out = tmp_path / "cli.mp4"
+    assert main(["--video", str(video), "--output", str(out), "--no-telemetry"]) == 0
+    assert out.exists() and not list(tmp_path.glob("*_telemetry.*"))
+
+
+def test_track_video_possession_end_to_end(tmp_path, monkeypatch):
+    """Fake YOLO: 2 red + 2 blue players; the ball sits at red player #1's feet,
+    and is missed on two frames, which are interpolated."""
+    import torch
+    from ultralytics.engine.results import Results
+
+    h, w, n_frames = 360, 640, 12
+    boxes = [(60, 100, 100, 200), (200, 100, 240, 200), (340, 100, 380, 200), (480, 100, 520, 200)]
+    kits = [(30, 30, 200), (30, 30, 200), (200, 80, 20), (200, 80, 20)]  # BGR red x2, blue x2
+    ball = (85, 192, 95, 202)  # 10 px box at player #1's feet
+    missed = {5, 6}
+
+    path = tmp_path / "match.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    for _ in range(n_frames):
+        frame = np.full((h, w, 3), (40, 140, 40), dtype=np.uint8)
+        for (x1, y1, x2, y2), kit in zip(boxes, kits):
+            frame[y1:y2, x1:x2] = kit
+        writer.write(frame)
+    writer.release()
+
+    class FakeYOLO:
+        def __init__(self, *_args, **_kwargs):
+            self.predictor = None
+            self.calls = 0
+
+        def track(self, frame, **_kwargs):
+            rows = [[*b, i + 1, 0.9, 0] for i, b in enumerate(boxes)]
+            if self.calls not in missed:
+                rows.append([*ball, 99, 0.8, 32])
+            self.calls += 1
+            data = torch.tensor(rows, dtype=torch.float32)  # x1, y1, x2, y2, id, conf, cls
+            return [Results(frame, path="", names={0: "person", 32: "sports ball"}, boxes=data)]
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    metrics = track_video(path, output_path=tmp_path / "o.mp4", filter_scenes=False, warmup_sec=0.12)
+
+    assert metrics["ball_raw_frames"] == n_frames - len(missed)
+    assert metrics["ball_interpolated_frames"] == len(missed)
+    # Red kits have the higher LAB A chroma, so red is T1 (T0 is the lower-A team).
+    assert metrics["team_1_possession_pct"] == 100.0
+    assert metrics["team_0_possession_pct"] == 0.0
+    assert metrics["passes_count"] == metrics["turnovers_count"] == 0
+
+    rows = list(csv.DictReader(open(metrics["telemetry_csv_path"])))
+    # Carrier confirmed after min_hold_frames (3) consecutive frames: frame index 2.
+    assert [r["carrier_id"] for r in rows[:3]] == ["", "", "1"]
+    assert {r["possession_team"] for r in rows[2:]} == {"1"}
+    assert [r["ball_interpolated"] for r in rows[4:8]] == ["False", "True", "True", "False"]
+    assert rows[5]["ball_x"] == "90.0" and rows[5]["ball_y"] == "197.0"
