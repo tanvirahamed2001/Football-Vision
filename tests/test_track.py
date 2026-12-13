@@ -61,3 +61,56 @@ def test_track_video_with_scene_filter_marks_empty_pitch_non_play(tmp_path):
 def test_cli_exits_cleanly_on_missing_video(tmp_path, capsys):
     assert main(["--video", str(tmp_path / "nope.mp4")]) == 1
     assert "Video not found" in capsys.readouterr().err
+
+
+def test_track_video_with_team_classification_returns_team_metrics(tmp_path):
+    video = _make_dummy_video(tmp_path / "dummy.mp4")
+    metrics = track_video(
+        video, output_path=tmp_path / "teams.mp4", filter_scenes=False, classify_teams=True
+    )
+    assert {"team_0_detections", "team_1_detections"} <= metrics.keys()
+    # No people in the dummy clip, so nothing can be assigned to a team.
+    assert metrics["team_0_detections"] == 0
+    assert metrics["team_1_detections"] == 0
+    assert metrics["frames_processed"] == 10
+
+
+def test_track_video_assigns_teams_from_jersey_colours(tmp_path, monkeypatch):
+    """Fake YOLO tracking output: 2 red and 2 blue players on a grass clip."""
+    import torch
+    from ultralytics.engine.results import Results
+
+    import src.track as track_mod
+
+    h, w, n_frames = 360, 640, 6
+    boxes = [(60, 100, 100, 200), (200, 100, 240, 200), (340, 100, 380, 200), (480, 100, 520, 200)]
+    kits = [(30, 30, 200), (30, 30, 200), (200, 80, 20), (200, 80, 20)]  # BGR red x2, blue x2
+
+    path = tmp_path / "teams.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    for _ in range(n_frames):
+        frame = np.full((h, w, 3), (40, 140, 40), dtype=np.uint8)
+        for (x1, y1, x2, y2), kit in zip(boxes, kits):
+            frame[y1:y2, x1:x2] = kit
+        writer.write(frame)
+    writer.release()
+
+    class FakeYOLO:
+        def __init__(self, *_args, **_kwargs):
+            self.predictor = None
+
+        def track(self, frame, **_kwargs):
+            data = torch.tensor(
+                [[*b, i + 1, 0.9, 0] for i, b in enumerate(boxes)], dtype=torch.float32
+            )  # x1, y1, x2, y2, track_id, conf, class
+            return [Results(frame, path="", names={0: "person", 32: "sports ball"}, boxes=data)]
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    monkeypatch.setattr(track_mod, "WARMUP_WIDE_FRAMES", 3)
+
+    metrics = track_video(path, output_path=tmp_path / "o.mp4", filter_scenes=False)
+
+    # Frames 1-2 are warm-up (no teams yet); frames 3-6 label all 4 players: 2 per team.
+    assert metrics["team_0_detections"] == 8
+    assert metrics["team_1_detections"] == 8
+    assert metrics["unique_track_ids"] == 4
