@@ -15,6 +15,10 @@ TORSO_X = (0.20, 0.80)  # fraction of box width
 MIN_CROP_SIDE = 4
 MIN_NON_GREEN_FRACTION = 0.10
 VOTE_HISTORY = 15
+# Cluster on chroma only. Lightness (L) swings with shadow, blur and player size far
+# more than kit colour does; on data/clip_30fps.mp4 full-LAB K-Means matched 3/6
+# labelled warm-up tracks to the right team, A/B-only matched 6/6.
+CHROMA = slice(1, 3)
 
 
 def extract_jersey_color(frame: np.ndarray, bbox) -> np.ndarray | None:
@@ -53,7 +57,7 @@ def lab_to_bgr(lab: np.ndarray) -> tuple[int, int, int]:
 
 
 class TeamClassifier:
-    """Cluster players into two teams by jersey colour, smoothed per track."""
+    """Cluster players into two teams by jersey chroma (LAB A/B), smoothed per track."""
 
     def __init__(self, history: int = VOTE_HISTORY) -> None:
         self.history = history
@@ -68,15 +72,20 @@ class TeamClassifier:
 
     def fit(self, colors: list[np.ndarray]) -> None:
         samples = np.asarray([c for c in colors if c is not None], dtype=np.float32).reshape(-1, 3)
-        if len(np.unique(samples, axis=0)) < 2:
+        chroma = samples[:, CHROMA]
+        if len(np.unique(chroma, axis=0)) < 2:
             raise ValueError("Need at least 2 distinct colours to fit 2 teams")
-        self.kmeans = KMeans(n_clusters=2, n_init=10, random_state=42).fit(samples)
-        self.team_colors_bgr = [lab_to_bgr(c) for c in self.kmeans.cluster_centers_]
+        self.kmeans = KMeans(n_clusters=2, n_init=10, random_state=42).fit(chroma)
+        # Display colour: cluster A/B centroid with the members' median lightness.
+        self.team_colors_bgr = [
+            lab_to_bgr(np.r_[np.median(samples[self.kmeans.labels_ == k, 0]), centre])
+            for k, centre in enumerate(self.kmeans.cluster_centers_)
+        ]
 
     def predict(self, color: np.ndarray) -> int:
         if self.kmeans is None:
             raise RuntimeError("TeamClassifier.fit must be called before predict")
-        sample = np.asarray(color, dtype=np.float32).reshape(1, 3)
+        sample = np.asarray(color, dtype=np.float32).reshape(1, 3)[:, CHROMA]
         return int(self.kmeans.predict(sample)[0])
 
     def assign_track_team(self, track_id: int, color: np.ndarray) -> int:

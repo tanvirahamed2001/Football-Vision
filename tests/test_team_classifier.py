@@ -108,3 +108,14 @@ def test_reset_votes_clears_history_but_keeps_model():
     assert clf.predict(_lab(RED_BGR)) == red_team
     # History is gone: a single navy vote now decides the track.
     assert clf.assign_track_team(7, _lab(NAVY_BGR)) == 1 - red_team
+
+
+def test_same_kit_in_shadow_and_sunlight_stays_one_team():
+    """Lightness must not split a team: a shaded and a sunlit red kit share a team
+    while a navy kit at the same lightness as the shaded red goes to the other."""
+    shaded_red, sunlit_red = (15, 15, 110), (90, 90, 255)
+    colors = [_lab(shaded_red)] * 5 + [_lab(sunlit_red)] * 5 + [_lab(NAVY_BGR)] * 10
+    clf = TeamClassifier()
+    clf.fit(colors)
+    assert clf.predict(_lab(shaded_red)) == clf.predict(_lab(sunlit_red))
+    assert clf.predict(_lab(NAVY_BGR)) != clf.predict(_lab(shaded_red))
