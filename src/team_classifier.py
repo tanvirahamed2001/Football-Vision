@@ -62,6 +62,7 @@ class TeamClassifier:
     def __init__(self, history: int = VOTE_HISTORY) -> None:
         self.history = history
         self.kmeans: KMeans | None = None
+        self._cluster_to_team = np.arange(2)
         self.team_colors_bgr: list[tuple[int, int, int]] = []
         self._votes: dict[int, deque[int]] = {}
         self._decided: dict[int, int] = {}
@@ -75,18 +76,25 @@ class TeamClassifier:
         chroma = samples[:, CHROMA]
         if len(np.unique(chroma, axis=0)) < 2:
             raise ValueError("Need at least 2 distinct colours to fit 2 teams")
-        self.kmeans = KMeans(n_clusters=2, n_init=10, random_state=42).fit(chroma)
+        kmeans = KMeans(n_clusters=2, n_init=10, random_state=42).fit(chroma)
+        # K-Means cluster indices are arbitrary and can swap with sample order, so
+        # T0/T1 would flip between runs. Name teams by sorted centroid (A, then B):
+        # T0 is the team with the lower A (greener / less red) chroma.
+        centres = kmeans.cluster_centers_
+        team_order = np.lexsort((centres[:, 1], centres[:, 0]))  # cluster index per team
+        self._cluster_to_team = np.argsort(team_order)
+        self.kmeans = kmeans
         # Display colour: cluster A/B centroid with the members' median lightness.
         self.team_colors_bgr = [
-            lab_to_bgr(np.r_[np.median(samples[self.kmeans.labels_ == k, 0]), centre])
-            for k, centre in enumerate(self.kmeans.cluster_centers_)
+            lab_to_bgr(np.r_[np.median(samples[kmeans.labels_ == k, 0]), centres[k]])
+            for k in team_order
         ]
 
     def predict(self, color: np.ndarray) -> int:
         if self.kmeans is None:
             raise RuntimeError("TeamClassifier.fit must be called before predict")
         sample = np.asarray(color, dtype=np.float32).reshape(1, 3)[:, CHROMA]
-        return int(self.kmeans.predict(sample)[0])
+        return int(self._cluster_to_team[self.kmeans.predict(sample)[0]])
 
     def assign_track_team(self, track_id: int, color: np.ndarray) -> int:
         """Record this frame's prediction for `track_id`; return the majority team.

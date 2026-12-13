@@ -119,3 +119,28 @@ def test_same_kit_in_shadow_and_sunlight_stays_one_team():
     clf.fit(colors)
     assert clf.predict(_lab(shaded_red)) == clf.predict(_lab(sunlit_red))
     assert clf.predict(_lab(NAVY_BGR)) != clf.predict(_lab(shaded_red))
+
+
+def test_team_ids_are_deterministic_regardless_of_sample_order():
+    clf_ref = _fitted_classifier()
+    base = []
+    for seed, jersey in enumerate([RED_BGR] * 6 + [NAVY_BGR] * 3 + [DARK_GREEN_BGR] * 3):
+        frame, box = _player_frame(jersey, noise_seed=seed)
+        base.append(extract_jersey_color(frame, box))
+    probes = [_lab(c) for c in (RED_BGR, NAVY_BGR, DARK_GREEN_BGR, (60, 60, 230), (140, 60, 30))]
+    expected = [clf_ref.predict(p) for p in probes]
+
+    rng = np.random.default_rng(0)
+    for _ in range(10):
+        shuffled = [base[i] for i in rng.permutation(len(base))]
+        clf = TeamClassifier()
+        clf.fit(shuffled)
+        assert [clf.predict(p) for p in probes] == expected
+        assert clf.team_colors_bgr == clf_ref.team_colors_bgr
+
+
+def test_team_0_is_the_lower_a_chroma_cluster():
+    clf = _fitted_classifier()
+    # Red has high LAB A; navy/dark green have low A, so they are T0.
+    assert clf.predict(_lab(NAVY_BGR)) == 0
+    assert clf.predict(_lab(RED_BGR)) == 1
