@@ -77,15 +77,15 @@ def test_track_video_with_team_classification_returns_team_metrics(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "fps, warmup_sec, expected_per_team",
+    "fps, warmup_sec, expected_warmup_frames",
     [
-        (25.0, 0.12, 8),  # warm-up = 3 frames -> teams labelled on frames 3-6 -> 4 frames x 2
-        (25.0, 0.20, 4),  # warm-up = 5 frames -> frames 5-6
-        (10.0, 0.20, 10),  # same seconds at a lower fps = 2 frames -> frames 2-6
+        (25.0, 0.12, 3),
+        (25.0, 0.20, 5),
+        (10.0, 0.20, 2),  # same seconds at a lower fps = fewer frames
     ],
 )
 def test_track_video_assigns_teams_after_time_based_warmup(
-    tmp_path, monkeypatch, fps, warmup_sec, expected_per_team
+    tmp_path, monkeypatch, fps, warmup_sec, expected_warmup_frames
 ):
     """Fake YOLO tracking output: 2 red and 2 blue players on a 6-frame grass clip."""
     import torch
@@ -115,15 +115,27 @@ def test_track_video_assigns_teams_after_time_based_warmup(
             return [Results(frame, path="", names={0: "person", 32: "sports ball"}, boxes=data)]
 
     monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    from src.team_classifier import TeamClassifier
+
+    fit_sizes = []
+    original_fit = TeamClassifier.fit
+
+    def recording_fit(self, colors):
+        fit_sizes.append(len(colors))
+        return original_fit(self, colors)
+
+    monkeypatch.setattr(TeamClassifier, "fit", recording_fit)
 
     metrics = track_video(
         path, output_path=tmp_path / "o.mp4", filter_scenes=False, warmup_sec=warmup_sec
     )
 
-    # Teams are fitted on the last warm-up frame and every frame from then on labels
-    # all 4 players, 2 per team.
-    assert metrics["team_0_detections"] == expected_per_team
-    assert metrics["team_1_detections"] == expected_per_team
+    # Fitted once, on 4 players x the warm-up frames worth of jersey colours.
+    assert fit_sizes == [4 * expected_warmup_frames]
+    # Warm-up frames are back-filled with each track's team, so all 6 frames x 2
+    # players per team are labelled.
+    assert metrics["team_0_detections"] == 12
+    assert metrics["team_1_detections"] == 12
     assert metrics["unique_track_ids"] == 4
 
 

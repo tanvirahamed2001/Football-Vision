@@ -1,18 +1,32 @@
-"""Phase 2: BoT-SORT player tracking with broadcast shot filtering."""
+"""BoT-SORT player tracking with shot filtering, team colours, ball possession and telemetry.
+
+Pass 1 runs detection + tracking and records per-frame players and raw ball
+positions. The ball path is then cleaned (outlier filter + gap interpolation per
+camera shot) and possession / pass / turnover events are derived. Pass 2 re-reads
+the video and renders the annotated output from the recorded data.
+"""
 
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import supervision as sv
 
-from src.detect import PERSON_CLASS_ID, TARGET_CLASSES, get_device
+from src.ball_tracker import (
+    compute_possession_and_events,
+    filter_ball_outliers,
+    interpolate_ball_positions,
+)
+from src.detect import BALL_CLASS_ID, PERSON_CLASS_ID, TARGET_CLASSES, get_device
 from src.scene_filter import is_camera_cut, is_wide_play_frame
 from src.team_classifier import TeamClassifier, extract_jersey_color
 
@@ -20,12 +34,19 @@ DEFAULT_OUTPUT_DIR = Path("outputs")
 # Resolved from the repo root so the default works from any working directory.
 DEFAULT_TRACKER = str(Path(__file__).resolve().parent.parent / "configs" / "botsort_football.yaml")
 TRACE_LENGTH = 30  # frames of trail drawn behind each player
+BALL_TRAIL_LENGTH = 12  # frames of trail drawn behind the ball
 DEFAULT_WARMUP_SEC = 1.5  # seconds of wide-play jersey colours used to fit the teams
+BALL_MAX_GAP_SEC = 1.0  # longest ball gap filled by interpolation
 FALLBACK_FPS = 30.0  # used when the container has no FPS metadata
 # Palette slots used with custom_color_lookup.
-TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT, BALL_SLOT = 0, 1, 2, 3
-UNASSIGNED_COLOR = sv.Color(r=200, g=200, b=200)
-BALL_COLOR = sv.Color(r=255, g=215, b=0)
+TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT = 0, 1, 2
+UNASSIGNED_BGR = (200, 200, 200)
+DEFAULT_TEAM_BGR = [(235, 140, 40), (40, 40, 220)]  # used if teams were never fitted
+BALL_BGR = (0, 215, 255)
+CSV_COLUMNS = [
+    "frame_idx", "time_sec", "is_wide_play", "ball_x", "ball_y",
+    "ball_interpolated", "carrier_id", "possession_team",
+]
 
 
 def default_output_path(video_path: str | Path) -> Path:
@@ -53,6 +74,9 @@ def warmup_frame_count(fps: float, warmup_sec: float) -> int:
     return max(1, int(round(fps * warmup_sec)))
 
 
+# ------------------------------------------------------------------ drawing
+
+
 def _draw_non_play_label(frame: np.ndarray) -> np.ndarray:
     out = frame.copy()
     text, font, scale, thickness = "NON-PLAY", cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1
@@ -65,6 +89,137 @@ def _draw_non_play_label(frame: np.ndarray) -> np.ndarray:
     return out
 
 
+def _draw_possession_bar(
+    frame: np.ndarray, team_frames: list[int], team_bgr: list[tuple[int, int, int]]
+) -> None:
+    """Semi-transparent live possession bar, top centre, drawn in place."""
+    h, w = frame.shape[:2]
+    bar_w, bar_h = int(w * 0.30), max(18, int(h * 0.032))
+    x0, y0 = (w - bar_w) // 2, max(6, int(h * 0.012))
+    total = team_frames[0] + team_frames[1]
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x0, y0), (x0 + bar_w, y0 + bar_h), (30, 30, 30), -1)
+    if total:
+        split = x0 + int(round(bar_w * team_frames[0] / total))
+        cv2.rectangle(overlay, (x0, y0), (split, y0 + bar_h), team_bgr[0], -1)
+        cv2.rectangle(overlay, (split, y0), (x0 + bar_w, y0 + bar_h), team_bgr[1], -1)
+    cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, dst=frame)
+
+    if total:
+        p0 = 100.0 * team_frames[0] / total
+        text = f"T0 {p0:.1f}% | T1 {100.0 - p0:.1f}%"
+    else:
+        text = "Possession: --"
+    font, scale = cv2.FONT_HERSHEY_SIMPLEX, bar_h / 40.0
+    (tw, th), _ = cv2.getTextSize(text, font, scale, 1)
+    org = (x0 + (bar_w - tw) // 2, y0 + (bar_h + th) // 2)
+    cv2.putText(frame, text, org, font, scale, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(frame, text, org, font, scale, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def _draw_ball(
+    frame: np.ndarray, trail: deque, pos: tuple[float, float] | None, interpolated: bool
+) -> None:
+    """Ball trail plus marker: filled for a detection, hollow for an interpolated fill."""
+    r = max(4, frame.shape[0] // 150)
+    pts = [p for p in trail if p is not None]
+    for a, b in zip(pts, pts[1:]):
+        cv2.line(frame, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), BALL_BGR, 2, cv2.LINE_AA)
+    if pos is None:
+        return
+    c = (int(pos[0]), int(pos[1]))
+    if interpolated:
+        cv2.circle(frame, c, r, BALL_BGR, 2, cv2.LINE_AA)
+    else:
+        cv2.circle(frame, c, r, BALL_BGR, -1, cv2.LINE_AA)
+        cv2.circle(frame, c, r, (0, 0, 0), 1, cv2.LINE_AA)
+
+
+def _draw_carrier_marker(frame: np.ndarray, xyxy) -> None:
+    """Ball-coloured downward triangle above the ball carrier's box."""
+    x1, y1, x2, _ = (float(v) for v in xyxy)
+    cx, size = (x1 + x2) / 2, max(8, frame.shape[0] // 70)
+    tip_y = y1 - size * 2.2  # clear of the ID label
+    tri = np.array(
+        [[cx - size, tip_y - size * 1.4], [cx + size, tip_y - size * 1.4], [cx, tip_y]], np.int32
+    )
+    cv2.fillPoly(frame, [tri], BALL_BGR, cv2.LINE_AA)
+    cv2.polylines(frame, [tri], True, (0, 0, 0), 2, cv2.LINE_AA)
+
+
+# ------------------------------------------------------------- ball cleanup
+
+
+def clean_ball_path(
+    records: list[dict[str, Any]], fps: float
+) -> tuple[list[tuple[float, float] | None], list[bool], int]:
+    """Outlier-filter and interpolate raw ball centres one camera shot at a time,
+    so the ball path never bridges a camera cut. Returns positions, interpolated
+    flags, and the number of raw detections dropped as outliers."""
+    max_gap = max(1, int(round(fps * BALL_MAX_GAP_SEC)))
+    positions: list[tuple[float, float] | None] = [None] * len(records)
+    interpolated = [False] * len(records)
+    dropped = 0
+
+    start = 0
+    for end in range(1, len(records) + 1):
+        if end < len(records) and not records[end]["cut"]:
+            continue
+        raw = [r["ball_raw"] for r in records[start:end]]
+        kept = filter_ball_outliers(raw)
+        dropped += sum(a is not None and b is None for a, b in zip(raw, kept))
+        for k, (pos, interp) in enumerate(interpolate_ball_positions(kept, max_gap_frames=max_gap)):
+            positions[start + k], interpolated[start + k] = pos, interp
+        start = end
+
+    # The ball is only meaningful on wide in-play frames.
+    for i, r in enumerate(records):
+        if not r["is_wide_play"]:
+            positions[i], interpolated[i] = None, False
+    return positions, interpolated, dropped
+
+
+# ----------------------------------------------------------------- telemetry
+
+
+def write_telemetry(
+    json_path: Path,
+    csv_path: Path,
+    metrics: dict[str, Any],
+    possession: dict[str, Any],
+    records: list[dict[str, Any]],
+    fps: float,
+    team_colors_bgr: list[tuple[int, int, int]] | None,
+) -> None:
+    summary = {k: v for k, v in possession.items() if k not in ("per_frame", "events")}
+    payload = {
+        "metrics": metrics,
+        "possession": summary,
+        "team_colors_bgr": team_colors_bgr,
+        "events": possession["events"],
+    }
+    json_path.write_text(json.dumps(payload, indent=2))
+
+    with csv_path.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        for rec, pf in zip(records, possession["per_frame"]):
+            writer.writerow({
+                "frame_idx": pf["frame_idx"],
+                "time_sec": round(pf["frame_idx"] / fps, 3),
+                "is_wide_play": rec["is_wide_play"],
+                "ball_x": "" if pf["ball_x"] is None else round(pf["ball_x"], 1),
+                "ball_y": "" if pf["ball_y"] is None else round(pf["ball_y"], 1),
+                "ball_interpolated": pf["ball_interpolated"],
+                "carrier_id": "" if pf["carrier_id"] is None else pf["carrier_id"],
+                "possession_team": "" if pf["possession_team"] is None else pf["possession_team"],
+            })
+
+
+# ---------------------------------------------------------------- pipeline
+
+
 def track_video(
     video_path: str | Path,
     output_path: str | Path | None = None,
@@ -75,9 +230,11 @@ def track_video(
     max_frames: int | None = None,
     classify_teams: bool = True,
     warmup_sec: float = DEFAULT_WARMUP_SEC,
+    export_telemetry: bool = True,
 ) -> dict:
-    """Track players and ball through a video and write an annotated mp4.
+    """Track players and ball, derive possession, write an annotated mp4 and telemetry.
 
+    Telemetry goes next to the output video as `<stem>_telemetry.json` / `.csv`.
     Returns measured metrics for the run.
     Raises FileNotFoundError if the video is missing, ValueError if it is unreadable.
     """
@@ -112,11 +269,16 @@ def track_video(
 
     device = get_device()
     model = YOLO(model_name)
-    palette = sv.ColorPalette([UNASSIGNED_COLOR] * 3 + [BALL_COLOR])
-    box_annotator = sv.BoxAnnotator(color=palette)
-    label_annotator = sv.LabelAnnotator(color=palette, text_color=sv.Color.BLACK)
-    trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
-    annotators = (box_annotator, label_annotator, trace_annotator)
+    # The tracker only returns tracked boxes, and the ball rarely clears the
+    # new-track threshold. Capture the raw detections first: this callback is
+    # registered before track() adds its own, so it runs before the tracker.
+    raw_boxes: dict[str, np.ndarray] = {}
+
+    def _capture_raw(predictor) -> None:
+        raw_boxes["data"] = predictor.results[0].boxes.data.cpu().numpy()
+
+    if hasattr(model, "add_callback"):
+        model.add_callback("on_predict_postprocess_end", _capture_raw)
 
     team_classifier = TeamClassifier() if classify_teams else None
     warmup_frames = warmup_frame_count(fps, warmup_sec)
@@ -124,31 +286,29 @@ def track_video(
         warmup_frames = min(warmup_frames, max_frames)
     warmup_colors: list[np.ndarray] = []
     warmup_seen = 0
-    team_detections = [0, 0]
 
-    frames_processed = 0
-    wide_play_frames = 0
-    non_play_frames = 0
+    records: list[dict[str, Any]] = []
     camera_cuts = 0
     player_track_frames: Counter[int] = Counter()  # track id -> wide-play frames seen
     prev_frame = None
 
     start = time.perf_counter()
     try:
-        while max_frames is None or frames_processed < max_frames:
+        # ---- pass 1: detect, track, classify, record
+        while max_frames is None or len(records) < max_frames:
             ok, frame = cap.read()
             if not ok:
                 break
 
-            if filter_scenes and is_camera_cut(prev_frame, frame):
+            cut = bool(filter_scenes and is_camera_cut(prev_frame, frame))
+            if cut:
                 camera_cuts += 1
                 reset_tracker(model)
-                trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
-                annotators = (box_annotator, label_annotator, trace_annotator)
                 if team_classifier is not None:
                     team_classifier.reset_votes()
             prev_frame = frame
 
+            raw_boxes.pop("data", None)
             result = model.track(
                 frame,
                 persist=True,
@@ -160,14 +320,30 @@ def track_video(
             )[0]
             detections = sv.Detections.from_ultralytics(result)
             person_boxes = detections.xyxy[detections.class_id == PERSON_CLASS_ID]
-
-            if filter_scenes and not is_wide_play_frame(frame, person_boxes):
-                non_play_frames += 1
-                writer.write(_draw_non_play_label(frame))
-                frames_processed += 1
+            wide = not filter_scenes or is_wide_play_frame(frame, person_boxes)
+            record: dict[str, Any] = {
+                "frame_idx": len(records), "cut": cut, "is_wide_play": wide,
+                "players": [], "ball_raw": None,
+            }
+            records.append(record)
+            if not wide:
                 continue
 
-            wide_play_frames += 1
+            # Highest-confidence ball box (raw if captured, else whatever was tracked).
+            raw = raw_boxes.get("data")
+            if raw is not None and len(raw):
+                balls = raw[raw[:, -1] == BALL_CLASS_ID]
+                ball_xyxy = balls[np.argmax(balls[:, 4]), :4] if len(balls) else None
+            else:
+                is_ball = detections.class_id == BALL_CLASS_ID
+                ball_xyxy = (
+                    detections.xyxy[is_ball][np.argmax(detections.confidence[is_ball])]
+                    if is_ball.any() else None
+                )
+            if ball_xyxy is not None:
+                record["ball_raw"] = (
+                    float((ball_xyxy[0] + ball_xyxy[2]) / 2), float((ball_xyxy[1] + ball_xyxy[3]) / 2)
+                )
 
             if team_classifier is not None and not team_classifier.is_fitted:
                 warmup_colors.extend(
@@ -179,64 +355,135 @@ def track_video(
                         team_classifier.fit(warmup_colors)
                     except ValueError:
                         pass  # not enough distinct colours yet; keep collecting
-                    else:
-                        palette = sv.ColorPalette(
-                            [sv.Color.from_bgr_tuple(c) for c in team_classifier.team_colors_bgr]
-                            + [UNASSIGNED_COLOR, BALL_COLOR]
-                        )
-                        for annotator in annotators:
-                            annotator.color = palette
+
+            # Ultralytics returns only confirmed tracks; tracker_id is None when there are none.
+            if detections.tracker_id is None:
+                continue
+            for xyxy, cid, tid in zip(detections.xyxy, detections.class_id, detections.tracker_id):
+                if cid != PERSON_CLASS_ID:
+                    continue
+                tid = int(tid)
+                player_track_frames[tid] += 1
+                team = None
+                if team_classifier is not None and team_classifier.is_fitted:
+                    color = extract_jersey_color(frame, xyxy)
+                    team = (
+                        team_classifier.assign_track_team(tid, color)
+                        if color is not None
+                        else team_classifier.team_of(tid)
+                    )
+                record["players"].append({
+                    "track_id": tid, "team_id": team, "xyxy": xyxy.astype(float),
+                    "foot_pos": (float((xyxy[0] + xyxy[2]) / 2), float(xyxy[3])),
+                })
+    finally:
+        cap.release()
+
+    # ---- analysis
+    # Tracks seen during warm-up (before the fit) take their later team.
+    last_team: dict[int, int] = {}
+    for rec in records:
+        for pl in rec["players"]:
+            if pl["team_id"] is not None:
+                last_team[pl["track_id"]] = pl["team_id"]
+    team_detections = [0, 0]
+    for rec in records:
+        for pl in rec["players"]:
+            if pl["team_id"] is None:
+                pl["team_id"] = last_team.get(pl["track_id"])
+            if pl["team_id"] is not None:
+                team_detections[pl["team_id"]] += 1
+
+    ball_pos, ball_interp, ball_dropped = clean_ball_path(records, fps)
+    possession = compute_possession_and_events(
+        [
+            {
+                "frame_idx": rec["frame_idx"], "is_wide_play": rec["is_wide_play"],
+                "ball_pos": ball_pos[i], "ball_interpolated": ball_interp[i],
+                "players": rec["players"],
+            }
+            for i, rec in enumerate(records)
+        ],
+        fps=fps,
+    )
+
+    fitted = team_classifier is not None and team_classifier.is_fitted
+    team_bgr = list(team_classifier.team_colors_bgr) if fitted else list(DEFAULT_TEAM_BGR)
+
+    # ---- pass 2: render
+    palette = sv.ColorPalette([sv.Color.from_bgr_tuple(c) for c in team_bgr + [UNASSIGNED_BGR]])
+    box_annotator = sv.BoxAnnotator(color=palette)
+    label_annotator = sv.LabelAnnotator(color=palette, text_color=sv.Color.BLACK)
+    trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
+    ball_trail: deque = deque(maxlen=BALL_TRAIL_LENGTH)
+    live_team_frames = [0, 0]
+
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for i, rec in enumerate(records):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            pf = possession["per_frame"][i]
+            if pf["possession_team"] is not None:
+                live_team_frames[pf["possession_team"]] += 1
+            if rec["cut"]:
+                trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
+                ball_trail.clear()
+
+            if not rec["is_wide_play"]:
+                ball_trail.clear()
+                annotated = _draw_non_play_label(frame)
+                _draw_possession_bar(annotated, live_team_frames, team_bgr)
+                writer.write(annotated)
+                continue
 
             annotated = frame.copy()
-            # Ultralytics returns only confirmed tracks; tracker_id is None when there are none.
-            if detections.tracker_id is not None and len(detections):
-                labels, slots = [], []
-                for xyxy, cid, tid in zip(detections.xyxy, detections.class_id, detections.tracker_id):
-                    tid = int(tid)
-                    if cid != PERSON_CLASS_ID:
-                        labels.append("ball")
-                        slots.append(BALL_SLOT)
-                        continue
-                    player_track_frames[tid] += 1
-                    team = None
-                    if team_classifier is not None and team_classifier.is_fitted:
-                        color = extract_jersey_color(frame, xyxy)
-                        team = (
-                            team_classifier.assign_track_team(tid, color)
-                            if color is not None
-                            else team_classifier.team_of(tid)
-                        )
-                    if team is None:
-                        labels.append(f"#{tid}")
-                        slots.append(UNASSIGNED_SLOT)
-                    else:
-                        team_detections[team] += 1
-                        labels.append(f"T{team} #{tid}")
-                        slots.append(TEAM0_SLOT if team == 0 else TEAM1_SLOT)
-
-                lookup = np.asarray(slots, dtype=np.int64)
-                annotated = trace_annotator.annotate(
-                    scene=annotated, detections=detections, custom_color_lookup=lookup
+            players = rec["players"]
+            if players:
+                dets = sv.Detections(
+                    xyxy=np.array([p["xyxy"] for p in players], dtype=float),
+                    class_id=np.full(len(players), PERSON_CLASS_ID),
+                    tracker_id=np.array([p["track_id"] for p in players]),
                 )
-                annotated = box_annotator.annotate(
-                    scene=annotated, detections=detections, custom_color_lookup=lookup
+                lookup = np.array(
+                    [UNASSIGNED_SLOT if p["team_id"] is None else p["team_id"] for p in players],
+                    dtype=np.int64,
                 )
+                labels = [
+                    f"#{p['track_id']}" if p["team_id"] is None else f"T{p['team_id']} #{p['track_id']}"
+                    for p in players
+                ]
+                annotated = trace_annotator.annotate(annotated, dets, custom_color_lookup=lookup)
+                annotated = box_annotator.annotate(annotated, dets, custom_color_lookup=lookup)
                 annotated = label_annotator.annotate(
-                    scene=annotated, detections=detections, labels=labels, custom_color_lookup=lookup
+                    annotated, dets, labels=labels, custom_color_lookup=lookup
                 )
+
+            ball_trail.append(ball_pos[i])
+            _draw_ball(annotated, ball_trail, ball_pos[i], ball_interp[i])
+            carrier = next((p for p in players if p["track_id"] == pf["carrier_id"]), None)
+            if carrier is not None:
+                _draw_carrier_marker(annotated, carrier["xyxy"])
+            _draw_possession_bar(annotated, live_team_frames, team_bgr)
             writer.write(annotated)
-            frames_processed += 1
     finally:
         cap.release()
         writer.release()
     elapsed = time.perf_counter() - start
 
+    frames_processed = len(records)
+    wide_play_frames = sum(r["is_wide_play"] for r in records)
     lengths = list(player_track_frames.values())
-    return {
+    stem = video_path.stem
+    json_path = output_path.parent / f"{stem}_telemetry.json" if export_telemetry else None
+    csv_path = output_path.parent / f"{stem}_telemetry.csv" if export_telemetry else None
+
+    metrics = {
         "device": device,
         "frames_processed": frames_processed,
         "wide_play_frames": wide_play_frames,
-        "non_play_frames": non_play_frames,
+        "non_play_frames": frames_processed - wide_play_frames,
         "camera_cuts": camera_cuts,
         "elapsed_sec": round(elapsed, 3),
         "avg_fps": round(frames_processed / elapsed, 2) if elapsed > 0 else 0.0,
@@ -244,8 +491,25 @@ def track_video(
         "avg_track_length_frames": round(float(np.mean(lengths)), 2) if lengths else 0.0,
         "team_0_detections": team_detections[0],
         "team_1_detections": team_detections[1],
+        "ball_raw_frames": sum(
+            p is not None and not interp for p, interp in zip(ball_pos, ball_interp)
+        ),
+        "ball_interpolated_frames": sum(ball_interp),
+        "ball_outliers_dropped": ball_dropped,
+        "team_0_possession_pct": possession["team_0_possession_pct"],
+        "team_1_possession_pct": possession["team_1_possession_pct"],
+        "passes_count": possession["passes_count"],
+        "turnovers_count": possession["turnovers_count"],
         "output_path": str(output_path),
+        "telemetry_json_path": str(json_path) if json_path else None,
+        "telemetry_csv_path": str(csv_path) if csv_path else None,
     }
+    if export_telemetry:
+        write_telemetry(
+            json_path, csv_path, metrics, possession, records, fps,
+            team_bgr if fitted else None,
+        )
+    return metrics
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -278,6 +542,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_WARMUP_SEC,
         help="Seconds of wide-play footage used to fit the team colours",
     )
+    p.add_argument(
+        "--no-telemetry",
+        dest="export_telemetry",
+        action="store_false",
+        help="Skip writing <stem>_telemetry.json / .csv",
+    )
     return p.parse_args(argv)
 
 
@@ -294,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             max_frames=args.max_frames,
             classify_teams=args.classify_teams,
             warmup_sec=args.warmup_sec,
+            export_telemetry=args.export_telemetry,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
