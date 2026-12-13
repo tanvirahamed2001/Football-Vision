@@ -1,7 +1,8 @@
 import cv2
 import numpy as np
+import pytest
 
-from src.track import main, track_video
+from src.track import main, track_video, warmup_frame_count
 
 EXPECTED_KEYS = {
     "device",
@@ -75,19 +76,27 @@ def test_track_video_with_team_classification_returns_team_metrics(tmp_path):
     assert metrics["frames_processed"] == 10
 
 
-def test_track_video_assigns_teams_from_jersey_colours(tmp_path, monkeypatch):
-    """Fake YOLO tracking output: 2 red and 2 blue players on a grass clip."""
+@pytest.mark.parametrize(
+    "fps, warmup_sec, expected_per_team",
+    [
+        (25.0, 0.12, 8),  # warm-up = 3 frames -> teams labelled on frames 3-6 -> 4 frames x 2
+        (25.0, 0.20, 4),  # warm-up = 5 frames -> frames 5-6
+        (10.0, 0.20, 10),  # same seconds at a lower fps = 2 frames -> frames 2-6
+    ],
+)
+def test_track_video_assigns_teams_after_time_based_warmup(
+    tmp_path, monkeypatch, fps, warmup_sec, expected_per_team
+):
+    """Fake YOLO tracking output: 2 red and 2 blue players on a 6-frame grass clip."""
     import torch
     from ultralytics.engine.results import Results
-
-    import src.track as track_mod
 
     h, w, n_frames = 360, 640, 6
     boxes = [(60, 100, 100, 200), (200, 100, 240, 200), (340, 100, 380, 200), (480, 100, 520, 200)]
     kits = [(30, 30, 200), (30, 30, 200), (200, 80, 20), (200, 80, 20)]  # BGR red x2, blue x2
 
     path = tmp_path / "teams.mp4"
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     for _ in range(n_frames):
         frame = np.full((h, w, 3), (40, 140, 40), dtype=np.uint8)
         for (x1, y1, x2, y2), kit in zip(boxes, kits):
@@ -106,13 +115,15 @@ def test_track_video_assigns_teams_from_jersey_colours(tmp_path, monkeypatch):
             return [Results(frame, path="", names={0: "person", 32: "sports ball"}, boxes=data)]
 
     monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
-    monkeypatch.setattr(track_mod, "WARMUP_WIDE_FRAMES", 3)
 
-    metrics = track_video(path, output_path=tmp_path / "o.mp4", filter_scenes=False)
+    metrics = track_video(
+        path, output_path=tmp_path / "o.mp4", filter_scenes=False, warmup_sec=warmup_sec
+    )
 
-    # Frames 1-2 are warm-up (no teams yet); frames 3-6 label all 4 players: 2 per team.
-    assert metrics["team_0_detections"] == 8
-    assert metrics["team_1_detections"] == 8
+    # Teams are fitted on the last warm-up frame and every frame from then on labels
+    # all 4 players, 2 per team.
+    assert metrics["team_0_detections"] == expected_per_team
+    assert metrics["team_1_detections"] == expected_per_team
     assert metrics["unique_track_ids"] == 4
 
 
@@ -127,3 +138,25 @@ def test_default_tracker_config_exists_and_is_football_tuned():
     assert cfg["track_high_thresh"] == 0.5
     assert cfg["new_track_thresh"] == 0.6
     assert cfg["match_thresh"] == 0.8
+
+
+@pytest.mark.parametrize(
+    "fps, warmup_sec, expected",
+    [
+        (30.0, 1.5, 45),
+        (59.94, 1.5, 90),  # same 1.5 s at 60 fps needs twice the frames
+        (25.0, 1.5, 38),  # 37.5 rounds to 38
+        (0.0, 1.5, 45),  # missing FPS metadata falls back to 30 fps
+        (-1.0, 1.0, 30),
+        (30.0, 0.0, 1),  # always at least one frame
+    ],
+)
+def test_warmup_frame_count_is_time_based(fps, warmup_sec, expected):
+    assert warmup_frame_count(fps, warmup_sec) == expected
+
+
+def test_cli_accepts_warmup_sec(tmp_path):
+    video = _make_dummy_video(tmp_path / "dummy.mp4", n_frames=3)
+    out = tmp_path / "cli.mp4"
+    assert main(["--video", str(video), "--output", str(out), "--warmup-sec", "0.5"]) == 0
+    assert out.exists()

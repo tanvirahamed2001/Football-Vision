@@ -20,7 +20,8 @@ DEFAULT_OUTPUT_DIR = Path("outputs")
 # Resolved from the repo root so the default works from any working directory.
 DEFAULT_TRACKER = str(Path(__file__).resolve().parent.parent / "configs" / "botsort_football.yaml")
 TRACE_LENGTH = 30  # frames of trail drawn behind each player
-WARMUP_WIDE_FRAMES = 30  # wide-play frames of jersey colours used to fit the teams
+DEFAULT_WARMUP_SEC = 1.5  # seconds of wide-play jersey colours used to fit the teams
+FALLBACK_FPS = 30.0  # used when the container has no FPS metadata
 # Palette slots used with custom_color_lookup.
 TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT, BALL_SLOT = 0, 1, 2, 3
 UNASSIGNED_COLOR = sv.Color(r=200, g=200, b=200)
@@ -45,6 +46,13 @@ def reset_tracker(model) -> None:
             tracker._ids = ids
 
 
+def warmup_frame_count(fps: float, warmup_sec: float) -> int:
+    """Number of wide-play frames that make up `warmup_sec` seconds at `fps`."""
+    if fps <= 0:
+        fps = FALLBACK_FPS
+    return max(1, int(round(fps * warmup_sec)))
+
+
 def _draw_non_play_label(frame: np.ndarray) -> np.ndarray:
     out = frame.copy()
     text, font, scale, thickness = "NON-PLAY", cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1
@@ -66,6 +74,7 @@ def track_video(
     filter_scenes: bool = True,
     max_frames: int | None = None,
     classify_teams: bool = True,
+    warmup_sec: float = DEFAULT_WARMUP_SEC,
 ) -> dict:
     """Track players and ball through a video and write an annotated mp4.
 
@@ -90,7 +99,7 @@ def track_video(
         cap.release()
         raise ValueError(f"Video has invalid dimensions: {video_path}")
     if fps <= 0:
-        fps = 25.0
+        fps = FALLBACK_FPS
 
     output_path = Path(output_path) if output_path else default_output_path(video_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,9 +119,11 @@ def track_video(
     annotators = (box_annotator, label_annotator, trace_annotator)
 
     team_classifier = TeamClassifier() if classify_teams else None
-    warmup_target = min(WARMUP_WIDE_FRAMES, max_frames) if max_frames else WARMUP_WIDE_FRAMES
+    warmup_frames = warmup_frame_count(fps, warmup_sec)
+    if max_frames:
+        warmup_frames = min(warmup_frames, max_frames)
     warmup_colors: list[np.ndarray] = []
-    warmup_frames = 0
+    warmup_seen = 0
     team_detections = [0, 0]
 
     frames_processed = 0
@@ -162,8 +173,8 @@ def track_video(
                 warmup_colors.extend(
                     c for c in (extract_jersey_color(frame, b) for b in person_boxes) if c is not None
                 )
-                warmup_frames += 1
-                if warmup_frames >= warmup_target:
+                warmup_seen += 1
+                if warmup_seen >= warmup_frames:
                     try:
                         team_classifier.fit(warmup_colors)
                     except ValueError:
@@ -261,6 +272,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_false",
         help="Skip jersey-colour team clustering",
     )
+    p.add_argument(
+        "--warmup-sec",
+        type=float,
+        default=DEFAULT_WARMUP_SEC,
+        help="Seconds of wide-play footage used to fit the team colours",
+    )
     return p.parse_args(argv)
 
 
@@ -276,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
             filter_scenes=args.filter_scenes,
             max_frames=args.max_frames,
             classify_teams=args.classify_teams,
+            warmup_sec=args.warmup_sec,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
