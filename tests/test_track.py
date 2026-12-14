@@ -150,9 +150,11 @@ def test_default_tracker_config_exists_and_is_football_tuned():
     cfg = yaml.safe_load(open(DEFAULT_TRACKER))
     assert cfg["tracker_type"] == "botsort"
     assert cfg["track_buffer"] == 60
-    assert cfg["track_high_thresh"] == 0.5
-    assert cfg["new_track_thresh"] == 0.6
+    assert cfg["track_high_thresh"] == 0.35
+    assert cfg["new_track_thresh"] == 0.4
     assert cfg["match_thresh"] == 0.8
+    assert cfg["with_reid"] is True
+    assert cfg["model"] == "auto"
 
 
 @pytest.mark.parametrize(
