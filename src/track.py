@@ -42,8 +42,9 @@ DEFAULT_CONF = 0.25  # person boxes
 DEFAULT_BALL_CONF = 0.10  # the ball is small and blurred, so it gets a lower threshold
 FALLBACK_FPS = 30.0  # used when the container has no FPS metadata
 # Palette slots used with custom_color_lookup.
-TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT = 0, 1, 2
+TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT, OTHER_SLOT = 0, 1, 2, 3
 UNASSIGNED_BGR = (200, 200, 200)
+OTHER_BGR = (128, 128, 128)  # goalkeeper / referee flagged by colour outliers (COCO mode)
 DEFAULT_TEAM_BGR = [(235, 140, 40), (40, 40, 220)]  # used if teams were never fitted
 BALL_BGR = (0, 215, 255)
 MODEL_TYPES = ("coco", "football")
@@ -449,6 +450,9 @@ def track_video(
                         if color is not None
                         else team_classifier.team_of(tid)
                     )
+                    if team_classifier.role_of(tid) == "other":
+                        # Mostly outlier kit colours: keeper / referee, not a team player.
+                        team, role = None, "other"
                 record["players"].append({
                     "track_id": tid, "team_id": team, "role": role, "xyxy": xyxy.astype(float),
                     "foot_pos": (float((xyxy[0] + xyxy[2]) / 2), float(xyxy[3])),
@@ -458,16 +462,24 @@ def track_video(
         cap.release()
 
     # ---- analysis
-    # Tracks seen during warm-up (before the fit) take their later team.
+    # A track's final role wins: one that ended up "other" (outlier kit) is "other"
+    # on every frame. Tracks seen during warm-up (before the fit) take their later team.
+    last_role: dict[int, str] = {}
     last_team: dict[int, int] = {}
     for rec in records:
         for pl in rec["players"]:
+            if pl["role"] in ("player", "other"):
+                last_role[pl["track_id"]] = pl["role"]
             if pl["team_id"] is not None:
                 last_team[pl["track_id"]] = pl["team_id"]
+    for rec in records:
+        for pl in rec["players"]:
+            if last_role.get(pl["track_id"]) == "other":
+                pl["role"], pl["team_id"] = "other", None
     team_detections = [0, 0]
     for rec in records:
         for pl in rec["players"]:
-            if pl["team_id"] is None:
+            if pl["team_id"] is None and pl["role"] == "player":
                 pl["team_id"] = last_team.get(pl["track_id"])
             if pl["team_id"] is not None:
                 team_detections[pl["team_id"]] += 1
@@ -489,7 +501,9 @@ def track_video(
     team_bgr = list(team_classifier.team_colors_bgr) if fitted else list(DEFAULT_TEAM_BGR)
 
     # ---- pass 2: render
-    palette = sv.ColorPalette([sv.Color.from_bgr_tuple(c) for c in team_bgr + [UNASSIGNED_BGR]])
+    palette = sv.ColorPalette(
+        [sv.Color.from_bgr_tuple(c) for c in team_bgr + [UNASSIGNED_BGR, OTHER_BGR]]
+    )
     box_annotator = sv.BoxAnnotator(color=palette)
     label_annotator = sv.LabelAnnotator(color=palette, text_color=sv.Color.BLACK)
     trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
@@ -526,7 +540,12 @@ def track_video(
                     tracker_id=np.array([p["track_id"] for p in players]),
                 )
                 lookup = np.array(
-                    [UNASSIGNED_SLOT if p["team_id"] is None else p["team_id"] for p in players],
+                    [
+                        OTHER_SLOT if p["role"] == "other"
+                        else UNASSIGNED_SLOT if p["team_id"] is None
+                        else p["team_id"]
+                        for p in players
+                    ],
                     dtype=np.int64,
                 )
                 labels = [

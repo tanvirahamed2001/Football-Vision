@@ -24,7 +24,7 @@ def test_summarize_counts_boxes_ball_ids_and_flips():
     assert s["wide_play_frames"] == 3
     assert s["avg_player_boxes_per_wide_frame"] == round(7 / 3, 2)
     assert s["ball_raw_detection_pct"] == round(100 * 2 / 3, 1)
-    assert s["unique_player_track_ids"] == 2  # track 3 is "other", track 9 non-play
+    assert s["unique_player_track_ids"] == 3  # tracks 1-3 ("other" counts); 9 is non-play
     assert s["team_flip_tracks"] == 1  # track 1: 0 -> 1; track 2's None is not a flip
 
 

@@ -3,7 +3,7 @@
 Prints, from the pipeline's own pass-1 records:
 - avg player boxes per wide-play frame (every tracked person box)
 - % of wide-play frames with a raw ball detection (before outlier filter / interpolation)
-- unique "player" track IDs (ID-churn proxy: fewer is better for a fixed set of players)
+- unique player track IDs, incl. COCO "other" (ID-churn proxy: fewer is better)
 - "player" tracks whose team flips at least once during the clip
 
 Usage:
@@ -35,7 +35,11 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         for pl in r["players"]:
             if pl.get("role") == "player" and pl.get("team_id") is not None:
                 team_seq.setdefault(pl["track_id"], []).append(pl["team_id"])
-    player_ids = {pl["track_id"] for r in wide for pl in r["players"] if pl.get("role") == "player"}
+    # "other" = COCO person flagged as keeper/referee by kit colour; still counted so
+    # the ID-churn number stays comparable before and after that classification.
+    player_ids = {
+        pl["track_id"] for r in wide for pl in r["players"] if pl.get("role") in ("player", "other")
+    }
     flips = sum(any(a != b for a, b in zip(s, s[1:])) for s in team_seq.values())
 
     return {

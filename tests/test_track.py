@@ -543,3 +543,52 @@ def test_ball_trail_does_not_bridge_long_gaps():
     assert _ball_trail_segments(trail, max_gap_frames=3) == [
         ((0.0, 0.0), (1.0, 0.0)), ((9.0, 0.0), (10.0, 0.0)),
     ]
+
+
+def test_coco_outlier_kit_track_is_other_without_team(tmp_path, monkeypatch):
+    """9 red + 9 blue outfielders and 1 white keeper: the keeper's track gets
+    role "other", no team, and is never the ball carrier."""
+    import torch
+    from ultralytics.engine.results import Results
+
+    h, w, n_frames = 360, 640, 8
+    kits = [(30, 30, 200)] * 9 + [(200, 80, 20)] * 9 + [(235, 235, 235)]
+    # Outfielders 30 px apart; the keeper 72 px from the nearest one, beyond the
+    # 0.6 x 100 px control radius, so only the keeper could own the ball.
+    boxes = [(10 + 30 * i, 100, 36 + 30 * i, 200) for i in range(18)] + [(590, 100, 620, 200)]
+    keeper_id = len(kits)
+    kx1, _, kx2, ky2 = boxes[-1]
+    ball = ((kx1 + kx2) / 2 - 4, ky2 - 8, (kx1 + kx2) / 2 + 4, ky2)  # at the keeper's feet
+
+    path = tmp_path / "keeper.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    for _ in range(n_frames):
+        frame = np.full((h, w, 3), (40, 140, 40), dtype=np.uint8)
+        for (x1, y1, x2, y2), kit in zip(boxes, kits):
+            frame[y1:y2, x1 + 3:x2 - 3] = kit
+        writer.write(frame)
+    writer.release()
+
+    class FakeYOLO:
+        def __init__(self, *_args, **_kwargs):
+            self.predictor = None
+
+        def track(self, frame, **_kwargs):
+            rows = [[*b, i + 1, 0.9, 0] for i, b in enumerate(boxes)] + [[*ball, 99, 0.8, 32]]
+            data = torch.tensor(rows, dtype=torch.float32)
+            return [Results(frame, path="", names={0: "person", 32: "sports ball"}, boxes=data)]
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    records = []
+    metrics = track_video(
+        path, output_path=tmp_path / "o.mp4", filter_scenes=False, warmup_sec=0.08,
+        records_out=records,
+    )
+    keeper = [p for r in records for p in r["players"] if p["track_id"] == keeper_id]
+    assert keeper and all(p["role"] == "other" and p["team_id"] is None for p in keeper)
+    outfield = [p for r in records for p in r["players"] if p["track_id"] != keeper_id]
+    assert all(p["role"] == "player" and p["team_id"] is not None for p in outfield)
+    assert metrics["team_0_detections"] + metrics["team_1_detections"] == len(outfield)
+    assert metrics["team_0_possession_pct"] == metrics["team_1_possession_pct"] == 0.0
+    rows = list(csv.DictReader(open(metrics["telemetry_csv_path"])))
+    assert {r["carrier_id"] for r in rows} == {""}

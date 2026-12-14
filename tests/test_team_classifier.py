@@ -144,3 +144,82 @@ def test_team_0_is_the_lower_a_chroma_cluster():
     # Red has high LAB A; navy/dark green have low A, so they are T0.
     assert clf.predict(_lab(NAVY_BGR)) == 0
     assert clf.predict(_lab(RED_BGR)) == 1
+
+
+# ------------------------------------------------ goalkeeper / referee outliers
+
+BLUE_BGR = (200, 80, 20)
+WHITE_BGR = (235, 235, 235)
+GREY_BGR = (140, 140, 140)
+
+
+def _kit_samples(jersey, n, seed0):
+    return [extract_jersey_color(*_player_frame(jersey, noise_seed=seed0 + i)) for i in range(n)]
+
+
+def _fitted_with_keeper():
+    """Warm-up like a broadcast frame: 10 red + 10 blue outfielders and 1 white keeper."""
+    colors = _kit_samples(RED_BGR, 10, 0) + _kit_samples(BLUE_BGR, 10, 100) + _kit_samples(WHITE_BGR, 1, 200)
+    clf = TeamClassifier()
+    clf.fit(colors)
+    return clf
+
+
+def test_predict_with_distance_is_small_for_kits_and_large_for_neutral():
+    clf = _fitted_with_keeper()
+    red_team, red_d = clf.predict_with_distance(_lab(RED_BGR))
+    blue_team, blue_d = clf.predict_with_distance(_lab(BLUE_BGR))
+    _, white_d = clf.predict_with_distance(_lab(WHITE_BGR))
+    assert red_team != blue_team
+    assert red_d < clf.outlier_threshold and blue_d < clf.outlier_threshold
+    assert white_d > clf.outlier_threshold
+
+
+@pytest.mark.parametrize("outlier_bgr", [WHITE_BGR, GREY_BGR])
+def test_outlier_kit_is_never_given_a_team(outlier_bgr):
+    clf = _fitted_with_keeper()
+    assert clf.is_outlier(_lab(outlier_bgr))
+    assert not clf.is_outlier(_lab(RED_BGR)) and not clf.is_outlier(_lab(BLUE_BGR))
+    for i, color in enumerate(_kit_samples(outlier_bgr, 20, 300)):
+        assert clf.assign_track_team(1, color) is None, i
+    assert clf.team_of(1) is None
+    assert clf.role_of(1) == "other"
+
+
+def test_mostly_outlier_track_is_other_but_occasional_outlier_is_player():
+    clf = _fitted_with_keeper()
+    red_team = clf.predict(_lab(RED_BGR))
+    # An outfielder with an occasional washed-out (outlier) frame stays a player.
+    for k in range(10):
+        clf.assign_track_team(7, _lab(WHITE_BGR) if k % 4 == 0 else _lab(RED_BGR))
+    assert clf.role_of(7) == "player" and clf.team_of(7) == red_team
+    # A keeper whose kit sometimes reads as red is still "other" (most frames outliers).
+    for k in range(10):
+        clf.assign_track_team(1, _lab(RED_BGR) if k % 4 == 0 else _lab(WHITE_BGR))
+    assert clf.role_of(1) == "other"
+    assert clf.role_of(999) == "player"  # unseen track
+
+
+def test_reset_votes_clears_outlier_counts():
+    clf = _fitted_with_keeper()
+    clf.assign_track_team(1, _lab(WHITE_BGR))
+    assert clf.role_of(1) == "other"
+    clf.reset_votes()
+    assert clf.role_of(1) == "player"
+
+
+def test_white_keeper_is_outlier_even_with_same_chroma_as_dark_team():
+    """Real failure on mbappe_goal1_10s: the white keeper's A/B sat inside the dark
+    team's chroma cluster (only lightness differs), so chroma distance missed it."""
+    dark = (55, 60, 60)  # near-neutral dark kit, like Madrid's
+    colors = _kit_samples(RED_BGR, 10, 0) + _kit_samples(dark, 10, 100) + _kit_samples(WHITE_BGR, 1, 200)
+    clf = TeamClassifier()
+    clf.fit(colors)
+    dark_team = clf.predict(_lab(dark))
+    assert clf.predict(_lab(WHITE_BGR)) == dark_team  # chroma alone can't tell them apart
+    assert clf.is_outlier(_lab(WHITE_BGR))
+    # Fresh observations of the outfield kits (through the same extractor) are not outliers.
+    assert not any(clf.is_outlier(c) for c in _kit_samples(dark, 10, 400) + _kit_samples(RED_BGR, 10, 500))
+    for color in _kit_samples(WHITE_BGR, 10, 300):
+        assert clf.assign_track_team(1, color) is None
+    assert clf.role_of(1) == "other"
