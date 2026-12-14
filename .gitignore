@@ -228,3 +228,4 @@ outputs/
 
 # model weights
 *.pt
+.DS_Store
