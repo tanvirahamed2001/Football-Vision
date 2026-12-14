@@ -263,6 +263,7 @@ def track_video(
     imgsz: int = 640,
     model_type: str = "coco",
     device: str | None = None,
+    records_out: list[dict[str, Any]] | None = None,
 ) -> dict:
     """Track players and ball, derive possession, write an annotated mp4 and telemetry.
 
@@ -270,7 +271,8 @@ def track_video(
     from the weights' class names; goalkeepers and referees are tracked and drawn
     but never team-clustered or credited with possession.
     Telemetry goes next to the output video as `<stem>_telemetry.json` / `.csv`.
-    Returns measured metrics for the run.
+    Returns measured metrics for the run. If `records_out` is a list, the per-frame
+    pass-1 records (players, raw ball, wide-play flag) are appended to it.
     Raises FileNotFoundError if the video is missing, ValueError if it is unreadable.
     """
     from ultralytics import YOLO  # deferred: slow import
@@ -559,6 +561,8 @@ def track_video(
         "telemetry_json_path": str(json_path) if json_path else None,
         "telemetry_csv_path": str(csv_path) if csv_path else None,
     }
+    if records_out is not None:
+        records_out.extend(records)
     if export_telemetry:
         write_telemetry(
             json_path, csv_path, metrics, possession, records, fps,
