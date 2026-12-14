@@ -63,10 +63,12 @@ def main(argv: list[str] | None = None) -> int:
         classify_teams=args.classify_teams, warmup_sec=args.warmup_sec,
         export_telemetry=args.export_telemetry, imgsz=args.imgsz, model_type=args.model_type,
         device=args.device, records_out=records,
-        **{k: getattr(args, k) for k in ("ball_conf",) if hasattr(args, k)},
+        ball_conf=args.ball_conf,
     )
     report = {"label": ours.label, "video": args.video, **summarize(records)}
-    for k in ("weights", "model_type", "imgsz", "device", "frames_processed", "avg_fps", "output_path"):
+    for k in ("ball_outliers_dropped", "ball_interpolated_frames", "team_0_possession_pct",
+              "team_1_possession_pct", "passes_count", "turnovers_count", "weights", "model_type",
+              "imgsz", "device", "frames_processed", "avg_fps", "output_path"):
         report[k] = metrics[k]
     text = "\n".join(f"{k}: {v}" for k, v in report.items()) + "\n"
     print(text, end="")

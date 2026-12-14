@@ -427,7 +427,9 @@ def test_cli_parses_model_flags():
     )
     assert (args.weights, args.imgsz, args.model_type) == ("best.pt", 1280, "football")
     defaults = _parse_args(["--video", "v.mp4"])
-    assert (defaults.weights, defaults.imgsz, defaults.model_type) == ("yolo11n.pt", 640, "coco")
+    assert (defaults.weights, defaults.imgsz, defaults.model_type) == ("yolo11n.pt", 1280, "coco")
+    assert (defaults.conf, defaults.ball_conf) == (0.25, 0.10)
+    assert _parse_args(["--video", "v.mp4", "--ball-conf", "0.05"]).ball_conf == 0.05
     assert _parse_args(["--video", "v.mp4", "--model", "legacy.pt"]).weights == "legacy.pt"
     with pytest.raises(SystemExit):
         _parse_args(["--video", "v.mp4", "--model-type", "rugby"])
@@ -463,3 +465,80 @@ def test_device_flag_overrides_get_device(tmp_path, monkeypatch):
     seen.clear()
     metrics = track_video(video, output_path=tmp_path / "b.mp4", filter_scenes=False)
     assert metrics["device"] == "auto-picked" and set(seen) == {"auto-picked"}
+
+
+# ------------------------------------------------------- tracking accuracy fixes
+
+
+def _grass_video(path, n_frames, h=360, w=640, fps=25.0):
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for _ in range(n_frames):
+        writer.write(np.full((h, w, 3), (40, 140, 40), dtype=np.uint8))
+    writer.release()
+    return path
+
+
+@pytest.mark.parametrize("use_raw_callback", [True, False])
+def test_person_and_ball_confidence_split(tmp_path, monkeypatch, use_raw_callback):
+    """Detection runs at min(conf, ball_conf); a 0.15 person is dropped but a
+    0.15 ball is kept, and a 0.05 ball (below ball_conf) is ignored."""
+    import torch
+    from types import SimpleNamespace
+
+    from ultralytics.engine.results import Results
+
+    names = {0: "person", 32: "sports ball"}
+    strong, weak = (60, 100, 100, 200), (200, 100, 240, 200)
+    good_ball, faint_ball = (300, 190, 310, 200), (500, 190, 510, 200)
+    seen_conf = []
+
+    class FakeYOLO:
+        def __init__(self, *_args, **_kwargs):
+            self.predictor = None
+            self.callbacks = []
+
+        def track(self, frame, **kwargs):
+            seen_conf.append(kwargs["conf"])
+            raw = torch.tensor(
+                [[*strong, 0.9, 0], [*weak, 0.15, 0], [*good_ball, 0.15, 32], [*faint_ball, 0.05, 32]],
+                dtype=torch.float32,
+            )
+            for cb in self.callbacks:
+                cb(SimpleNamespace(results=[Results(frame, path="", names=names, boxes=raw)]))
+            tracked = torch.tensor(
+                [[*strong, 1, 0.9, 0], [*weak, 2, 0.15, 0], [*good_ball, 3, 0.15, 32],
+                 [*faint_ball, 4, 0.05, 32]],
+                dtype=torch.float32,
+            )
+            return [Results(frame, path="", names=names, boxes=tracked)]
+
+    if use_raw_callback:
+        FakeYOLO.add_callback = lambda self, _event, fn: self.callbacks.append(fn)
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    video = _grass_video(tmp_path / "v.mp4", n_frames=3)
+    records = []
+    metrics = track_video(
+        video, output_path=tmp_path / "o.mp4", filter_scenes=False, classify_teams=False,
+        conf=0.25, ball_conf=0.10, export_telemetry=False, records_out=records,
+    )
+    assert set(seen_conf) == {0.10}
+    assert metrics["conf"] == 0.25 and metrics["ball_conf"] == 0.10
+    for rec in records:
+        assert [p["track_id"] for p in rec["players"]] == [1]  # weak person dropped
+        assert rec["ball_raw"] == (305.0, 195.0)  # 0.15 ball kept, 0.05 ball ignored
+
+
+def test_ball_trail_does_not_bridge_long_gaps():
+    from collections import deque
+
+    from src.track import _ball_trail_segments
+
+    trail = deque([(0.0, 0.0), (1.0, 0.0), None, None, None, (9.0, 0.0), (10.0, 0.0)])
+    # Gap of 4 frames between (1, 0) and (9, 0).
+    assert _ball_trail_segments(trail, max_gap_frames=4) == [
+        ((0.0, 0.0), (1.0, 0.0)), ((1.0, 0.0), (9.0, 0.0)), ((9.0, 0.0), (10.0, 0.0)),
+    ]
+    assert _ball_trail_segments(trail, max_gap_frames=3) == [
+        ((0.0, 0.0), (1.0, 0.0)), ((9.0, 0.0), (10.0, 0.0)),
+    ]

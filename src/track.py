@@ -36,7 +36,10 @@ DEFAULT_TRACKER = str(Path(__file__).resolve().parent.parent / "configs" / "bots
 TRACE_LENGTH = 30  # frames of trail drawn behind each player
 BALL_TRAIL_LENGTH = 12  # frames of trail drawn behind the ball
 DEFAULT_WARMUP_SEC = 1.5  # seconds of wide-play jersey colours used to fit the teams
-BALL_MAX_GAP_SEC = 1.0  # longest ball gap filled by interpolation
+BALL_MAX_GAP_SEC = 0.4  # longest ball gap filled by interpolation / bridged by the trail
+DEFAULT_IMGSZ = 1280  # the ball is a few pixels wide at 640 on a 1080p broadcast frame
+DEFAULT_CONF = 0.25  # person boxes
+DEFAULT_BALL_CONF = 0.10  # the ball is small and blurred, so it gets a lower threshold
 FALLBACK_FPS = 30.0  # used when the container has no FPS metadata
 # Palette slots used with custom_color_lookup.
 TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT = 0, 1, 2
@@ -147,13 +150,26 @@ def _draw_possession_bar(
     cv2.putText(frame, text, org, font, scale, (255, 255, 255), 1, cv2.LINE_AA)
 
 
+def _ball_trail_segments(
+    trail: deque, max_gap_frames: int
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Segments between consecutive known ball positions in `trail` (one entry per
+    frame, None when the ball is unknown). Points more than `max_gap_frames` frames
+    apart are not joined, so the trail never draws a straight line across a gap."""
+    pts = [(i, p) for i, p in enumerate(trail) if p is not None]
+    return [(a, b) for (i, a), (j, b) in zip(pts, pts[1:]) if j - i <= max_gap_frames]
+
+
 def _draw_ball(
-    frame: np.ndarray, trail: deque, pos: tuple[float, float] | None, interpolated: bool
+    frame: np.ndarray,
+    trail: deque,
+    pos: tuple[float, float] | None,
+    interpolated: bool,
+    max_gap_frames: int = 12,
 ) -> None:
     """Ball trail plus marker: filled for a detection, hollow for an interpolated fill."""
     r = max(4, frame.shape[0] // 150)
-    pts = [p for p in trail if p is not None]
-    for a, b in zip(pts, pts[1:]):
+    for a, b in _ball_trail_segments(trail, max_gap_frames):
         cv2.line(frame, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), BALL_BGR, 2, cv2.LINE_AA)
     if pos is None:
         return
@@ -253,16 +269,17 @@ def track_video(
     video_path: str | Path,
     output_path: str | Path | None = None,
     weights: str = "yolo11n.pt",
-    conf: float = 0.25,
+    conf: float = DEFAULT_CONF,
     tracker: str = DEFAULT_TRACKER,
     filter_scenes: bool = True,
     max_frames: int | None = None,
     classify_teams: bool = True,
     warmup_sec: float = DEFAULT_WARMUP_SEC,
     export_telemetry: bool = True,
-    imgsz: int = 640,
+    imgsz: int = DEFAULT_IMGSZ,
     model_type: str = "coco",
     device: str | None = None,
+    ball_conf: float = DEFAULT_BALL_CONF,
     records_out: list[dict[str, Any]] | None = None,
 ) -> dict:
     """Track players and ball, derive possession, write an annotated mp4 and telemetry.
@@ -271,6 +288,8 @@ def track_video(
     from the weights' class names; goalkeepers and referees are tracked and drawn
     but never team-clustered or credited with possession.
     Telemetry goes next to the output video as `<stem>_telemetry.json` / `.csv`.
+    Detection runs at `min(conf, ball_conf)`; person boxes below `conf` are then
+    dropped, so people keep the stricter threshold while the ball gets the lower one.
     Returns measured metrics for the run. If `records_out` is a list, the per-frame
     pass-1 records (players, raw ball, wide-play flag) are appended to it.
     Raises FileNotFoundError if the video is missing, ValueError if it is unreadable.
@@ -357,12 +376,16 @@ def track_video(
                 persist=True,
                 tracker=tracker,
                 classes=track_classes,
-                conf=conf,
+                conf=min(conf, ball_conf),
                 imgsz=imgsz,
                 device=device,
                 verbose=False,
             )[0]
             detections = sv.Detections.from_ultralytics(result)
+            if detections.confidence is not None and len(detections):
+                # Inference ran at the lower ball threshold; hold people to `conf`.
+                weak_person = np.isin(detections.class_id, list(roles)) & (detections.confidence < conf)
+                detections = detections[~weak_person]
             is_person = np.isin(detections.class_id, list(roles))
             person_boxes = detections.xyxy[is_person]
             player_boxes = detections.xyxy[
@@ -382,10 +405,12 @@ def track_video(
             if ball_class is None:
                 ball_xyxy = None
             elif raw is not None and len(raw):
-                balls = raw[raw[:, -1] == ball_class]
+                balls = raw[(raw[:, -1] == ball_class) & (raw[:, 4] >= ball_conf)]
                 ball_xyxy = balls[np.argmax(balls[:, 4]), :4] if len(balls) else None
             else:
                 is_ball = detections.class_id == ball_class
+                if detections.confidence is not None:
+                    is_ball &= detections.confidence >= ball_conf
                 ball_xyxy = (
                     detections.xyxy[is_ball][np.argmax(detections.confidence[is_ball])]
                     if is_ball.any() else None
@@ -468,6 +493,7 @@ def track_video(
     label_annotator = sv.LabelAnnotator(color=palette, text_color=sv.Color.BLACK)
     trace_annotator = sv.TraceAnnotator(color=palette, trace_length=TRACE_LENGTH)
     ball_trail: deque = deque(maxlen=BALL_TRAIL_LENGTH)
+    trail_max_gap = max(1, int(round(fps * BALL_MAX_GAP_SEC)))
     live_team_frames = [0, 0]
 
     cap = cv2.VideoCapture(str(video_path))
@@ -515,7 +541,7 @@ def track_video(
                 )
 
             ball_trail.append(ball_pos[i])
-            _draw_ball(annotated, ball_trail, ball_pos[i], ball_interp[i])
+            _draw_ball(annotated, ball_trail, ball_pos[i], ball_interp[i], trail_max_gap)
             carrier = next((p for p in players if p["track_id"] == pf["carrier_id"]), None)
             if carrier is not None:
                 _draw_carrier_marker(annotated, carrier["xyxy"])
@@ -537,6 +563,8 @@ def track_video(
         "device": device,
         "weights": str(weights),
         "imgsz": imgsz,
+        "conf": conf,
+        "ball_conf": ball_conf,
         "model_type": model_type,
         "frames_processed": frames_processed,
         "wide_play_frames": wide_play_frames,
@@ -582,7 +610,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="yolo11n.pt",
         help="YOLO weights: a COCO model or a fine-tuned football detector (.pt)",
     )
-    p.add_argument("--imgsz", type=int, default=640, help="Inference image size (pixels)")
+    p.add_argument("--imgsz", type=int, default=DEFAULT_IMGSZ, help="Inference image size (pixels)")
     p.add_argument(
         "--model-type",
         choices=MODEL_TYPES,
@@ -595,7 +623,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help='Override device: "0" / "cuda" for NVIDIA GPUs, "mps", "cpu". '
         "Default: get_device() (mps or cpu; pass --device 0 on a CUDA machine).",
     )
-    p.add_argument("--conf", type=float, default=0.25, help="Confidence threshold")
+    p.add_argument("--conf", type=float, default=DEFAULT_CONF, help="Person confidence threshold")
+    p.add_argument(
+        "--ball-conf",
+        type=float,
+        default=DEFAULT_BALL_CONF,
+        help="Ball confidence threshold (detection runs at min(conf, ball-conf))",
+    )
     p.add_argument(
         "--tracker",
         default=DEFAULT_TRACKER,
@@ -646,6 +680,7 @@ def main(argv: list[str] | None = None) -> int:
             imgsz=args.imgsz,
             model_type=args.model_type,
             device=args.device,
+            ball_conf=args.ball_conf,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
