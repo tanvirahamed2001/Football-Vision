@@ -262,6 +262,7 @@ def track_video(
     export_telemetry: bool = True,
     imgsz: int = 640,
     model_type: str = "coco",
+    device: str | None = None,
 ) -> dict:
     """Track players and ball, derive possession, write an annotated mp4 and telemetry.
 
@@ -303,7 +304,7 @@ def track_video(
         cap.release()
         raise ValueError(f"Could not open video writer: {output_path}")
 
-    device = get_device()
+    device = device if device else get_device()
     model = YOLO(weights)
     class_ids = resolve_class_ids(getattr(model, "names", None), model_type)
     roles: dict[int, str] = class_ids["roles"]
@@ -584,6 +585,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="coco",
         help="coco: person=0/ball=32; football: ball/player/goalkeeper/referee by class name",
     )
+    p.add_argument(
+        "--device",
+        default=None,
+        help='Override device: "0" / "cuda" for NVIDIA GPUs, "mps", "cpu". '
+        "Default: get_device() (mps or cpu; pass --device 0 on a CUDA machine).",
+    )
     p.add_argument("--conf", type=float, default=0.25, help="Confidence threshold")
     p.add_argument(
         "--tracker",
@@ -634,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
             export_telemetry=args.export_telemetry,
             imgsz=args.imgsz,
             model_type=args.model_type,
+            device=args.device,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

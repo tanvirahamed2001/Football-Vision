@@ -429,3 +429,35 @@ def test_cli_parses_model_flags():
     assert _parse_args(["--video", "v.mp4", "--model", "legacy.pt"]).weights == "legacy.pt"
     with pytest.raises(SystemExit):
         _parse_args(["--video", "v.mp4", "--model-type", "rugby"])
+
+
+def test_device_flag_overrides_get_device(tmp_path, monkeypatch):
+    import torch
+    from ultralytics.engine.results import Results
+
+    import src.track as track_mod
+    from src.track import _parse_args
+
+    assert _parse_args(["--video", "v.mp4"]).device is None
+    assert _parse_args(["--video", "v.mp4", "--device", "0"]).device == "0"
+
+    seen = []
+
+    class FakeYOLO:
+        def __init__(self, *_args, **_kwargs):
+            self.predictor = None
+
+        def track(self, frame, **kwargs):
+            seen.append(kwargs["device"])
+            return [Results(frame, path="", names={0: "person"}, boxes=torch.zeros((0, 7)))]
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeYOLO)
+    monkeypatch.setattr(track_mod, "get_device", lambda: "auto-picked")
+    video = _make_dummy_video(tmp_path / "dummy.mp4", n_frames=2)
+
+    metrics = track_video(video, output_path=tmp_path / "a.mp4", filter_scenes=False, device="cuda:0")
+    assert metrics["device"] == "cuda:0" and set(seen) == {"cuda:0"}
+
+    seen.clear()
+    metrics = track_video(video, output_path=tmp_path / "b.mp4", filter_scenes=False)
+    assert metrics["device"] == "auto-picked" and set(seen) == {"auto-picked"}
