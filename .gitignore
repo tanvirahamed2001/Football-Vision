@@ -229,3 +229,4 @@ outputs/
 # model weights
 *.pt
 .DS_Store
+outputs_cloud/
