@@ -26,7 +26,7 @@ from src.ball_tracker import (
     filter_ball_outliers,
     interpolate_ball_positions,
 )
-from src.detect import BALL_CLASS_ID, PERSON_CLASS_ID, TARGET_CLASSES, get_device
+from src.detect import BALL_CLASS_ID, PERSON_CLASS_ID, get_device
 from src.scene_filter import is_camera_cut, is_wide_play_frame
 from src.team_classifier import TeamClassifier, extract_jersey_color
 
@@ -43,10 +43,39 @@ TEAM0_SLOT, TEAM1_SLOT, UNASSIGNED_SLOT = 0, 1, 2
 UNASSIGNED_BGR = (200, 200, 200)
 DEFAULT_TEAM_BGR = [(235, 140, 40), (40, 40, 220)]  # used if teams were never fitted
 BALL_BGR = (0, 215, 255)
+MODEL_TYPES = ("coco", "football")
+FOOTBALL_ROLES = ("player", "goalkeeper", "referee")
+ROLE_LABEL = {"goalkeeper": "GK", "referee": "REF"}
 CSV_COLUMNS = [
     "frame_idx", "time_sec", "is_wide_play", "ball_x", "ball_y",
     "ball_interpolated", "carrier_id", "possession_team",
 ]
+
+
+def resolve_class_ids(names: dict[int, str] | list[str] | None, model_type: str) -> dict[str, Any]:
+    """Map a detector's classes to pipeline roles.
+
+    Returns `{"roles": {class_id: role}, "ball": class_id | None}` where role is
+    "player", "goalkeeper" or "referee". Only "player" boxes are team-clustered.
+
+    - coco: COCO person (0) is a "player" (no goalkeeper/referee distinction) and
+      sports ball is 32.
+    - football: classes named ball / player / goalkeeper / referee (any case) are
+      looked up in `names`; a model without a "player" class is rejected.
+    """
+    if model_type == "coco":
+        return {"roles": {PERSON_CLASS_ID: "player"}, "ball": BALL_CLASS_ID}
+    if model_type != "football":
+        raise ValueError(f"Unknown model_type {model_type!r}; expected one of {MODEL_TYPES}")
+
+    items = names.items() if isinstance(names, dict) else enumerate(names or [])
+    by_name = {str(n).strip().lower(): int(i) for i, n in items}
+    roles = {by_name[r]: r for r in FOOTBALL_ROLES if r in by_name}
+    if "player" not in roles.values():
+        raise ValueError(
+            f"Football model has no 'player' class; model classes are {sorted(by_name)}"
+        )
+    return {"roles": roles, "ball": by_name.get("ball")}
 
 
 def default_output_path(video_path: str | Path) -> Path:
@@ -223,7 +252,7 @@ def write_telemetry(
 def track_video(
     video_path: str | Path,
     output_path: str | Path | None = None,
-    model_name: str = "yolo11n.pt",
+    weights: str = "yolo11n.pt",
     conf: float = 0.25,
     tracker: str = DEFAULT_TRACKER,
     filter_scenes: bool = True,
@@ -231,15 +260,22 @@ def track_video(
     classify_teams: bool = True,
     warmup_sec: float = DEFAULT_WARMUP_SEC,
     export_telemetry: bool = True,
+    imgsz: int = 640,
+    model_type: str = "coco",
 ) -> dict:
     """Track players and ball, derive possession, write an annotated mp4 and telemetry.
 
+    `model_type="football"` reads ball / player / goalkeeper / referee class IDs
+    from the weights' class names; goalkeepers and referees are tracked and drawn
+    but never team-clustered or credited with possession.
     Telemetry goes next to the output video as `<stem>_telemetry.json` / `.csv`.
     Returns measured metrics for the run.
     Raises FileNotFoundError if the video is missing, ValueError if it is unreadable.
     """
     from ultralytics import YOLO  # deferred: slow import
 
+    if model_type not in MODEL_TYPES:
+        raise ValueError(f"Unknown model_type {model_type!r}; expected one of {MODEL_TYPES}")
     video_path = Path(video_path)
     if not video_path.is_file():
         raise FileNotFoundError(f"Video not found: {video_path}")
@@ -268,7 +304,11 @@ def track_video(
         raise ValueError(f"Could not open video writer: {output_path}")
 
     device = get_device()
-    model = YOLO(model_name)
+    model = YOLO(weights)
+    class_ids = resolve_class_ids(getattr(model, "names", None), model_type)
+    roles: dict[int, str] = class_ids["roles"]
+    ball_class = class_ids["ball"]
+    track_classes = sorted(roles) + ([ball_class] if ball_class is not None else [])
     # The tracker only returns tracked boxes, and the ball rarely clears the
     # new-track threshold. Capture the raw detections first: this callback is
     # registered before track() adds its own, so it runs before the tracker.
@@ -313,13 +353,18 @@ def track_video(
                 frame,
                 persist=True,
                 tracker=tracker,
-                classes=TARGET_CLASSES,
+                classes=track_classes,
                 conf=conf,
+                imgsz=imgsz,
                 device=device,
                 verbose=False,
             )[0]
             detections = sv.Detections.from_ultralytics(result)
-            person_boxes = detections.xyxy[detections.class_id == PERSON_CLASS_ID]
+            is_person = np.isin(detections.class_id, list(roles))
+            person_boxes = detections.xyxy[is_person]
+            player_boxes = detections.xyxy[
+                np.isin(detections.class_id, [c for c, r in roles.items() if r == "player"])
+            ]
             wide = not filter_scenes or is_wide_play_frame(frame, person_boxes)
             record: dict[str, Any] = {
                 "frame_idx": len(records), "cut": cut, "is_wide_play": wide,
@@ -331,11 +376,13 @@ def track_video(
 
             # Highest-confidence ball box (raw if captured, else whatever was tracked).
             raw = raw_boxes.get("data")
-            if raw is not None and len(raw):
-                balls = raw[raw[:, -1] == BALL_CLASS_ID]
+            if ball_class is None:
+                ball_xyxy = None
+            elif raw is not None and len(raw):
+                balls = raw[raw[:, -1] == ball_class]
                 ball_xyxy = balls[np.argmax(balls[:, 4]), :4] if len(balls) else None
             else:
-                is_ball = detections.class_id == BALL_CLASS_ID
+                is_ball = detections.class_id == ball_class
                 ball_xyxy = (
                     detections.xyxy[is_ball][np.argmax(detections.confidence[is_ball])]
                     if is_ball.any() else None
@@ -347,7 +394,7 @@ def track_video(
 
             if team_classifier is not None and not team_classifier.is_fitted:
                 warmup_colors.extend(
-                    c for c in (extract_jersey_color(frame, b) for b in person_boxes) if c is not None
+                    c for c in (extract_jersey_color(frame, b) for b in player_boxes) if c is not None
                 )
                 warmup_seen += 1
                 if warmup_seen >= warmup_frames:
@@ -360,12 +407,14 @@ def track_video(
             if detections.tracker_id is None:
                 continue
             for xyxy, cid, tid in zip(detections.xyxy, detections.class_id, detections.tracker_id):
-                if cid != PERSON_CLASS_ID:
+                role = roles.get(int(cid))
+                if role is None:  # the ball
                     continue
                 tid = int(tid)
-                player_track_frames[tid] += 1
                 team = None
-                if team_classifier is not None and team_classifier.is_fitted:
+                if role == "player":
+                    player_track_frames[tid] += 1
+                if role == "player" and team_classifier is not None and team_classifier.is_fitted:
                     color = extract_jersey_color(frame, xyxy)
                     team = (
                         team_classifier.assign_track_team(tid, color)
@@ -373,7 +422,7 @@ def track_video(
                         else team_classifier.team_of(tid)
                     )
                 record["players"].append({
-                    "track_id": tid, "team_id": team, "xyxy": xyxy.astype(float),
+                    "track_id": tid, "team_id": team, "role": role, "xyxy": xyxy.astype(float),
                     "foot_pos": (float((xyxy[0] + xyxy[2]) / 2), float(xyxy[3])),
                 })
     finally:
@@ -451,7 +500,9 @@ def track_video(
                     dtype=np.int64,
                 )
                 labels = [
-                    f"#{p['track_id']}" if p["team_id"] is None else f"T{p['team_id']} #{p['track_id']}"
+                    f"{ROLE_LABEL[p['role']]} #{p['track_id']}" if p["role"] in ROLE_LABEL
+                    else f"#{p['track_id']}" if p["team_id"] is None
+                    else f"T{p['team_id']} #{p['track_id']}"
                     for p in players
                 ]
                 annotated = trace_annotator.annotate(annotated, dets, custom_color_lookup=lookup)
@@ -481,6 +532,9 @@ def track_video(
 
     metrics = {
         "device": device,
+        "weights": str(weights),
+        "imgsz": imgsz,
+        "model_type": model_type,
         "frames_processed": frames_processed,
         "wide_play_frames": wide_play_frames,
         "non_play_frames": frames_processed - wide_play_frames,
@@ -516,7 +570,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Track players and ball in a football video.")
     p.add_argument("--video", required=True, help="Path to input video")
     p.add_argument("--output", default=None, help="Output mp4 path")
-    p.add_argument("--model", default="yolo11n.pt", help="Ultralytics model weights")
+    p.add_argument(
+        "--weights",
+        "--model",
+        dest="weights",
+        default="yolo11n.pt",
+        help="YOLO weights: a COCO model or a fine-tuned football detector (.pt)",
+    )
+    p.add_argument("--imgsz", type=int, default=640, help="Inference image size (pixels)")
+    p.add_argument(
+        "--model-type",
+        choices=MODEL_TYPES,
+        default="coco",
+        help="coco: person=0/ball=32; football: ball/player/goalkeeper/referee by class name",
+    )
     p.add_argument("--conf", type=float, default=0.25, help="Confidence threshold")
     p.add_argument(
         "--tracker",
@@ -557,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         metrics = track_video(
             args.video,
             output_path=args.output,
-            model_name=args.model,
+            weights=args.weights,
             conf=args.conf,
             tracker=args.tracker,
             filter_scenes=args.filter_scenes,
@@ -565,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
             classify_teams=args.classify_teams,
             warmup_sec=args.warmup_sec,
             export_telemetry=args.export_telemetry,
+            imgsz=args.imgsz,
+            model_type=args.model_type,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from src.track import main, track_video, warmup_frame_count
+from src.track import main, resolve_class_ids, track_video, warmup_frame_count
 
 EXPECTED_KEYS = {
     "device",
@@ -290,3 +290,142 @@ def test_track_video_possession_end_to_end(tmp_path, monkeypatch):
     assert {r["possession_team"] for r in rows[2:]} == {"1"}
     assert [r["ball_interpolated"] for r in rows[4:8]] == ["False", "True", "True", "False"]
     assert rows[5]["ball_x"] == "90.0" and rows[5]["ball_y"] == "197.0"
+
+
+# --------------------------------------------------------------- phase 5: custom models
+
+
+def test_resolve_class_ids_coco_keeps_person_and_sports_ball():
+    ids = resolve_class_ids({0: "person", 32: "sports ball"}, "coco")
+    assert ids == {"roles": {0: "player"}, "ball": 32}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        {0: "Ball", 1: "Goalkeeper", 2: "Player", 3: "Referee"},  # Roboflow-style order
+        {0: " PLAYER ", 1: "referee", 2: "goalkeeper", 3: "BALL"},
+        ["ball", "goalkeeper", "player", "referee"],  # list form
+    ],
+)
+def test_resolve_class_ids_football_reads_names_case_insensitively(names):
+    ids = resolve_class_ids(names, "football")
+    items = names.items() if isinstance(names, dict) else enumerate(names)
+    expected = {str(n).strip().lower(): i for i, n in items}
+    assert ids["ball"] == expected["ball"]
+    assert ids["roles"] == {
+        expected["player"]: "player",
+        expected["goalkeeper"]: "goalkeeper",
+        expected["referee"]: "referee",
+    }
+
+
+def test_resolve_class_ids_football_without_ball_or_staff_classes():
+    assert resolve_class_ids({0: "player"}, "football") == {"roles": {0: "player"}, "ball": None}
+
+
+def test_resolve_class_ids_football_requires_player_class():
+    with pytest.raises(ValueError, match="no 'player' class"):
+        resolve_class_ids({0: "person", 32: "sports ball"}, "football")
+
+
+def test_resolve_class_ids_rejects_unknown_model_type():
+    with pytest.raises(ValueError):
+        resolve_class_ids({}, "basketball")
+
+
+def test_track_video_football_model_excludes_referee_and_goalkeeper(tmp_path, monkeypatch):
+    import torch
+    from ultralytics.engine.results import Results
+
+    from src.team_classifier import TeamClassifier
+
+    names = {0: "Ball", 1: "Goalkeeper", 2: "Player", 3: "Referee"}
+    h, w, n_frames = 360, 640, 8
+    # (box, BGR kit, class id, track id)
+    people = [
+        ((60, 100, 100, 200), (30, 30, 200), 2, 1),  # red player
+        ((140, 100, 180, 200), (30, 30, 200), 2, 2),  # red player
+        ((300, 100, 340, 200), (200, 80, 20), 2, 3),  # blue player
+        ((380, 100, 420, 200), (200, 80, 20), 2, 4),  # blue player
+        ((460, 100, 500, 200), (230, 200, 40), 3, 5),  # referee in cyan
+        ((560, 100, 600, 200), (0, 230, 230), 1, 6),  # goalkeeper in yellow
+    ]
+    ball = (325, 192, 335, 202)  # at blue player #3's feet
+
+    path = tmp_path / "football.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (w, h))
+    for _ in range(n_frames):
+        frame = np.full((h, w, 3), (40, 140, 40), dtype=np.uint8)
+        for (x1, y1, x2, y2), kit, _, _ in people:
+            frame[y1:y2, x1:x2] = kit
+        writer.write(frame)
+    writer.release()
+
+    track_calls = []
+
+    class FakeFootballYOLO:
+        def __init__(self, weights, *_args, **_kwargs):
+            self.weights = weights
+            self.names = names
+            self.predictor = None
+
+        def track(self, frame, **kwargs):
+            track_calls.append(kwargs)
+            rows = [[*b, tid, 0.9, cid] for b, _, cid, tid in people]
+            rows.append([*ball, 99, 0.8, 0])
+            data = torch.tensor(rows, dtype=torch.float32)  # x1, y1, x2, y2, id, conf, cls
+            return [Results(frame, path="", names=names, boxes=data)]
+
+    fit_sizes = []
+    original_fit = TeamClassifier.fit
+
+    def recording_fit(self, colors):
+        fit_sizes.append(len(colors))
+        return original_fit(self, colors)
+
+    monkeypatch.setattr("ultralytics.YOLO", FakeFootballYOLO)
+    monkeypatch.setattr(TeamClassifier, "fit", recording_fit)
+
+    metrics = track_video(
+        path,
+        output_path=tmp_path / "o.mp4",
+        weights="football_best.pt",
+        imgsz=1280,
+        model_type="football",
+        filter_scenes=False,
+        warmup_sec=0.12,  # 3 frames at 25 fps
+    )
+
+    # Inference got the requested resolution and all four football classes.
+    assert {c["imgsz"] for c in track_calls} == {1280}
+    assert sorted(track_calls[0]["classes"]) == [0, 1, 2, 3]
+    # Only the 4 outfield players are clustered: 4 colours x 3 warm-up frames.
+    assert fit_sizes == [4 * 3]
+    # Two players per team on all 8 frames; referee/goalkeeper are never on a team.
+    assert metrics["team_0_detections"] == metrics["team_1_detections"] == 2 * n_frames
+    assert metrics["unique_track_ids"] == 4
+    # The ball still feeds the ball tracker; blue (lower A chroma) is T0.
+    assert metrics["ball_raw_frames"] == n_frames
+    assert metrics["team_0_possession_pct"] == 100.0
+    assert (metrics["weights"], metrics["imgsz"], metrics["model_type"]) == (
+        "football_best.pt", 1280, "football"
+    )
+    telemetry = json.loads(open(metrics["telemetry_json_path"]).read())["metrics"]
+    assert (telemetry["weights"], telemetry["imgsz"], telemetry["model_type"]) == (
+        "football_best.pt", 1280, "football"
+    )
+
+
+def test_cli_parses_model_flags():
+    from src.track import _parse_args
+
+    args = _parse_args(
+        ["--video", "v.mp4", "--weights", "best.pt", "--imgsz", "1280", "--model-type", "football"]
+    )
+    assert (args.weights, args.imgsz, args.model_type) == ("best.pt", 1280, "football")
+    defaults = _parse_args(["--video", "v.mp4"])
+    assert (defaults.weights, defaults.imgsz, defaults.model_type) == ("yolo11n.pt", 640, "coco")
+    assert _parse_args(["--video", "v.mp4", "--model", "legacy.pt"]).weights == "legacy.pt"
+    with pytest.raises(SystemExit):
+        _parse_args(["--video", "v.mp4", "--model-type", "rugby"])
