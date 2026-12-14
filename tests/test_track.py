@@ -287,9 +287,10 @@ def test_track_video_possession_end_to_end(tmp_path, monkeypatch):
     assert metrics["passes_count"] == metrics["turnovers_count"] == 0
 
     rows = list(csv.DictReader(open(metrics["telemetry_csv_path"])))
-    # Carrier confirmed after min_hold_frames (3) consecutive frames: frame index 2.
-    assert [r["carrier_id"] for r in rows[:3]] == ["", "", "1"]
-    assert {r["possession_team"] for r in rows[2:]} == {"1"}
+    # Carrier confirmed after min_hold_frames (5) detected frames: frame index 4.
+    # The interpolated frames 5-6 keep the carrier.
+    assert [r["carrier_id"] for r in rows[:5]] == ["", "", "", "", "1"]
+    assert {r["possession_team"] for r in rows[4:]} == {"1"}
     assert [r["ball_interpolated"] for r in rows[4:8]] == ["False", "True", "True", "False"]
     assert rows[5]["ball_x"] == "90.0" and rows[5]["ball_y"] == "197.0"
 

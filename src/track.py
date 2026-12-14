@@ -452,6 +452,7 @@ def track_video(
                 record["players"].append({
                     "track_id": tid, "team_id": team, "role": role, "xyxy": xyxy.astype(float),
                     "foot_pos": (float((xyxy[0] + xyxy[2]) / 2), float(xyxy[3])),
+                    "box_h": float(xyxy[3] - xyxy[1]),
                 })
     finally:
         cap.release()

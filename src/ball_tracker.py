@@ -67,24 +67,36 @@ def _pct(part: int, total: int) -> float:
     return round(100.0 * part / total, 1) if total else 0.0
 
 
+def control_radius(player: dict[str, Any], ratio: float, fallback_px: float) -> float:
+    """Ball-control radius for `player`: `ratio` x its box height (so it shrinks for
+    players far from the camera), or `fallback_px` when no `box_h` is given."""
+    box_h = player.get("box_h")
+    return ratio * float(box_h) if box_h else fallback_px
+
+
 def compute_possession_and_events(
     frames_data: list[dict[str, Any]],
     fps: float = 30.0,
     control_radius_px: float = 75.0,
-    min_hold_frames: int = 3,
+    min_hold_frames: int = 5,
+    control_radius_ratio: float = 0.6,
 ) -> dict[str, Any]:
     """Derive ball carrier, team possession and pass/turnover events.
 
     Each `frames_data` entry: `frame_idx`, `is_wide_play`, `ball_pos` ((x, y) or
     None), optional `ball_interpolated`, and `players`: list of
-    `{track_id, team_id, foot_pos}`. Players without a team are ignored.
+    `{track_id, team_id, foot_pos, box_h?}`. Players without a team are ignored.
 
-    On wide-play frames the nearest player within `control_radius_px` of the ball
-    is the candidate carrier; a new carrier is confirmed only after holding the
-    ball for `min_hold_frames` consecutive frames, and the event is logged at the
-    confirming frame. Possession stays with the last confirmed team while the ball
-    travels between players. Non-play frames count for nobody and break a pending
-    hold streak.
+    On wide-play frames with a real (not interpolated) ball detection, the nearest
+    player within their control radius (`control_radius_ratio * box_h`, or
+    `control_radius_px` without `box_h`) of the ball is the candidate carrier; a
+    new carrier is confirmed only after holding the ball for `min_hold_frames`
+    detected frames, and the event is logged at the confirming frame. Interpolated
+    frames keep the current carrier and leave a pending hold as it is (neither
+    started, extended nor cleared): an interpolated straight line is a guess and
+    must not hand the ball to whoever it passes. Possession stays with the last
+    confirmed team while the ball travels between players. Non-play frames count
+    for nobody and break a pending hold streak.
     """
     per_frame: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
@@ -99,19 +111,23 @@ def compute_possession_and_events(
         idx = fd["frame_idx"]
         ball = fd.get("ball_pos")
         wide = bool(fd.get("is_wide_play"))
+        interpolated = bool(fd.get("ball_interpolated", False))
 
         candidate = None
-        if wide and ball is not None:
+        if wide and ball is not None and not interpolated:
             best = None
             for pl in fd.get("players", []):
                 if pl.get("team_id") is None:
                     continue
                 d = _dist(ball, pl["foot_pos"])
-                if d <= control_radius_px and (best is None or d < best[0]):
+                radius = control_radius(pl, control_radius_ratio, control_radius_px)
+                if d <= radius and (best is None or d < best[0]):
                     best = (d, int(pl["track_id"]), int(pl["team_id"]))
             candidate = best
 
-        if not wide or candidate is None:
+        if wide and ball is not None and interpolated:
+            pass  # guessed position: keep the carrier and any pending hold unchanged
+        elif not wide or candidate is None:
             pending_id, pending_team, pending_count = None, None, 0
         elif candidate[1] == carrier_id:
             pending_id, pending_team, pending_count = None, None, 0

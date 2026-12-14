@@ -148,3 +148,80 @@ def test_empty_input():
     res = compute_possession_and_events([])
     assert res["per_frame"] == [] and res["events"] == []
     assert res["team_0_possession_pct"] == res["team_1_possession_pct"] == 0.0
+
+
+# ------------------------------------------- real-detection-only, scaled radius
+
+
+def test_interpolated_ball_past_opponent_does_not_cause_turnover():
+    # Red #7 holds; the ball is then missed and interpolated across blue #9's feet
+    # for 6 frames before red #7 is seen with it again.
+    frames = [_frame(i, holder=7) for i in range(6)]
+    for i in range(6, 12):
+        f = _frame(i, holder=9)
+        f["ball_interpolated"] = True
+        frames.append(f)
+    frames += [_frame(i, holder=7) for i in range(12, 15)]
+    res = compute_possession_and_events(frames, fps=30.0, min_hold_frames=5)
+    assert res["events"] == []
+    assert res["turnovers_count"] == 0
+    assert {pf["carrier_id"] for pf in res["per_frame"][4:]} == {7}
+    assert res["team_1_possession_frames"] == 0
+
+
+def test_same_frames_with_real_detections_do_cause_turnover():
+    # Control for the test above: the same path as real detections does hand over.
+    frames = [_frame(i, holder=7) for i in range(6)] + [_frame(i, holder=9) for i in range(6, 12)]
+    res = compute_possession_and_events(frames, fps=30.0, min_hold_frames=5)
+    assert res["turnovers_count"] == 1
+
+
+def test_interpolated_frames_do_not_extend_pending_hold():
+    # Blue #9 has 3 real frames, then 3 interpolated ones: not yet 5 real frames.
+    frames = [_frame(i, holder=7) for i in range(5)]
+    frames += [_frame(i, holder=9) for i in range(5, 8)]
+    for i in range(8, 11):
+        f = _frame(i, holder=9)
+        f["ball_interpolated"] = True
+        frames.append(f)
+    res = compute_possession_and_events(frames, min_hold_frames=5)
+    assert res["events"] == []
+    # Two more real frames complete the 5-frame hold (the pending streak was kept).
+    frames += [_frame(i, holder=9) for i in range(11, 13)]
+    res = compute_possession_and_events(frames, min_hold_frames=5)
+    assert [e["frame"] for e in res["events"]] == [12]
+
+
+def test_default_min_hold_is_five_frames():
+    frames = [_frame(i, holder=7) for i in range(6)]
+    per_frame = compute_possession_and_events(frames)["per_frame"]
+    assert [pf["carrier_id"] for pf in per_frame] == [None] * 4 + [7, 7]
+
+
+@pytest.mark.parametrize(
+    "box_h, ball_offset, expected_carrier",
+    [
+        (40.0, 20.0, 5),     # far player, small box: radius 24 px, ball 20 px away
+        (40.0, 30.0, None),  # far player: 30 px is out of reach
+        (300.0, 150.0, 5),   # close-up player, big box: radius 180 px, ball 150 px away
+        (300.0, 200.0, None),
+    ],
+)
+def test_control_radius_scales_with_box_height(box_h, ball_offset, expected_carrier):
+    frames = [
+        {
+            "frame_idx": i, "is_wide_play": True, "ball_pos": (500.0 + ball_offset, 500.0),
+            "players": [{"track_id": 5, "team_id": 0, "foot_pos": (500.0, 500.0), "box_h": box_h}],
+        }
+        for i in range(6)
+    ]
+    res = compute_possession_and_events(frames, control_radius_ratio=0.6, min_hold_frames=5)
+    assert res["per_frame"][-1]["carrier_id"] == expected_carrier
+
+
+def test_control_radius_falls_back_to_pixels_without_box_height():
+    from src.ball_tracker import control_radius
+
+    assert control_radius({"box_h": 100.0}, 0.6, 75.0) == pytest.approx(60.0)
+    assert control_radius({}, 0.6, 75.0) == 75.0
+    assert control_radius({"box_h": None}, 0.6, 75.0) == 75.0
